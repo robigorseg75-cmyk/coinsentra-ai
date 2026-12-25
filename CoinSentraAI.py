@@ -3,7 +3,8 @@
 # COINSENTRA AI PRO — EARLY ACCESS WEBSITE
 # €9.99/month planned price — NO PAYMENTS ACTIVATED
 # ============================================================
-
+import os
+import time
 import re
 import json
 import threading
