@@ -1,3 +1,4 @@
+
 import json
 import os
 import re
@@ -9,8 +10,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
+try:
+    import psycopg
+    DATABASE_DRIVER_AVAILABLE = True
+except ImportError:
+    psycopg = None
+    DATABASE_DRIVER_AVAILABLE = False
+
+
 # ============================================================
-# COINSENTRA AI BUYER BETA 6.0
+# COINSENTRA AI BUYER PRO - DATABASE INTEGRATION BETA 6.1
 # Multi-chain crypto discovery and buyer research
 # ============================================================
 
@@ -25,6 +34,9 @@ REQUEST_TIMEOUT = 15
 REFRESH_SECONDS = 90
 MAX_RETRY_SECONDS = 600
 MAX_POOLS_PER_CHAIN = 20
+
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+DATABASE_ENABLED = bool(DATABASE_URL and DATABASE_DRIVER_AVAILABLE)
 
 NETWORKS = {
     "solana": {
@@ -57,8 +69,17 @@ cache_lock = threading.Lock()
 cached_pools = []
 last_success = None
 last_errors = {}
+
 analysis_cache = {}
 analysis_lock = threading.Lock()
+
+database_lock = threading.Lock()
+database_status = {
+    "configured": DATABASE_ENABLED,
+    "connected": False,
+    "last_error": None,
+    "last_check": None
+}
 
 
 # ============================================================
@@ -68,7 +89,9 @@ analysis_lock = threading.Lock()
 def safe_number(value):
     try:
         result = float(value)
-        if result != result or result in (float("inf"), float("-inf")):
+        if result != result or result in (
+            float("inf"), float("-inf")
+        ):
             return 0.0
         return result
     except (TypeError, ValueError):
@@ -82,16 +105,24 @@ def utc_now():
 def get_age_seconds(created_at):
     if not created_at:
         return 999999999
+
     try:
         created = datetime.fromisoformat(
             str(created_at).replace("Z", "+00:00")
         )
+
         if created.tzinfo is None:
             created = created.replace(tzinfo=timezone.utc)
+
         return max(
             0,
-            int((datetime.now(timezone.utc) - created).total_seconds())
+            int(
+                (
+                    datetime.now(timezone.utc) - created
+                ).total_seconds()
+            )
         )
+
     except (ValueError, TypeError):
         return 999999999
 
@@ -99,20 +130,25 @@ def get_age_seconds(created_at):
 def age_text(seconds):
     if seconds >= 999999999:
         return "Unknown"
+
     if seconds < 60:
         return str(seconds) + " sec"
+
     if seconds < 3600:
         return str(seconds // 60) + " min"
+
     if seconds < 86400:
         return str(seconds // 3600) + " hr"
+
     return str(seconds // 86400) + " days"
 
 
 def api_get(url, extra_headers=None):
     headers = {
         "Accept": "application/json",
-        "User-Agent": "CoinSentraAI/6.0 BuyerResearch"
+        "User-Agent": "CoinSentraAI/6.1 BuyerResearch"
     }
+
     if extra_headers:
         headers.update(extra_headers)
 
@@ -123,12 +159,260 @@ def api_get(url, extra_headers=None):
 
 
 def clamp(value, minimum=0, maximum=100):
-    return max(minimum, min(maximum, int(round(value))))
+    return max(
+        minimum,
+        min(maximum, int(round(value)))
+    )
+
+
+def risk_level_from_score(score):
+    if score is None:
+        return "unknown"
+
+    score = clamp(score)
+
+    if score >= 85:
+        return "critical"
+
+    if score >= 60:
+        return "high"
+
+    if score >= 30:
+        return "medium"
+
+    return "low"
+
+
+# ============================================================
+# NEON DATABASE
+# ============================================================
+
+def database_connect():
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not configured.")
+
+    if not DATABASE_DRIVER_AVAILABLE:
+        raise RuntimeError(
+            "psycopg is not installed. Add psycopg[binary] to requirements.txt."
+        )
+
+    return psycopg.connect(
+        DATABASE_URL,
+        connect_timeout=5
+    )
+
+
+def database_health_check():
+    global database_status
+
+    if not DATABASE_URL:
+        with database_lock:
+            database_status.update({
+                "configured": False,
+                "connected": False,
+                "last_error": "DATABASE_URL is not configured.",
+                "last_check": utc_now()
+            })
+
+        return False
+
+    if not DATABASE_DRIVER_AVAILABLE:
+        with database_lock:
+            database_status.update({
+                "configured": True,
+                "connected": False,
+                "last_error": "psycopg is not installed.",
+                "last_check": utc_now()
+            })
+
+        return False
+
+    try:
+        with database_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+                cursor.fetchone()
+
+        with database_lock:
+            database_status.update({
+                "configured": True,
+                "connected": True,
+                "last_error": None,
+                "last_check": utc_now()
+            })
+
+        return True
+
+    except Exception as error:
+        with database_lock:
+            database_status.update({
+                "configured": True,
+                "connected": False,
+                "last_error": str(error)[:250],
+                "last_check": utc_now()
+            })
+
+        print("Database connection error:", str(error)[:250])
+        return False
+
+
+def save_token_scan(report):
+    """
+    Save a completed token research report.
+
+    The user_id remains NULL until authentication is implemented.
+    """
+
+    if not DATABASE_ENABLED:
+        return False
+
+    try:
+        network = report.get("network")
+
+        if network not in NETWORKS:
+            return False
+
+        security = report.get("security") or {}
+        opportunity = report.get("opportunityScore")
+        risk = security.get("riskScore")
+
+        if risk is None:
+            level = "unknown"
+        else:
+            level = risk_level_from_score(risk)
+
+        analysis_json = json.dumps(
+            report,
+            ensure_ascii=False
+        )
+
+        with database_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO public.token_scans (
+                        user_id,
+                        chain,
+                        token_address,
+                        opportunity_score,
+                        risk_score,
+                        risk_level,
+                        analysis
+                    )
+                    VALUES (
+                        NULL,
+                        %s,
+                        %s,
+                        %s,
+                        %s,
+                        %s,
+                        %s::jsonb
+                    )
+                    """,
+                    (
+                        network,
+                        report.get("tokenAddress"),
+                        opportunity,
+                        risk,
+                        level,
+                        analysis_json
+                    )
+                )
+
+        print(
+            "Database: token scan saved:",
+            network,
+            report.get("tokenAddress")
+        )
+
+        return True
+
+    except Exception as error:
+        print("Database token scan error:", str(error)[:250])
+        return False
+
+
+def save_security_report(network, address, security):
+    """
+    Save contract security results separately.
+    """
+
+    if not DATABASE_ENABLED:
+        return False
+
+    try:
+        if network not in NETWORKS:
+            return False
+
+        risk = security.get("riskScore")
+
+        if risk is None:
+            level = "unknown"
+        else:
+            level = risk_level_from_score(risk)
+
+        findings = {
+            "warnings": security.get("warnings", []),
+            "checks": security.get("checks", []),
+            "buyTax": security.get("buyTax"),
+            "sellTax": security.get("sellTax"),
+            "rugcheckScore": security.get("rugcheckScore"),
+            "source": security.get("source"),
+            "provider": security.get("provider")
+        }
+
+        findings_json = json.dumps(
+            findings,
+            ensure_ascii=False
+        )
+
+        with database_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO public.security_reports (
+                        chain,
+                        token_address,
+                        provider,
+                        risk_score,
+                        risk_level,
+                        findings
+                    )
+                    VALUES (
+                        %s,
+                        %s,
+                        %s,
+                        %s,
+                        %s,
+                        %s::jsonb
+                    )
+                    """,
+                    (
+                        network,
+                        address,
+                        security.get("provider"),
+                        risk,
+                        level,
+                        findings_json
+                    )
+                )
+
+        print(
+            "Database: security report saved:",
+            network,
+            address
+        )
+
+        return True
+
+    except Exception as error:
+        print("Database security report error:", str(error)[:250])
+        return False
 
 
 # ============================================================
 # OPPORTUNITY SCORING
-# This is a market-data heuristic, not a buy signal.
+# Market-data heuristic, NOT a buy signal.
 # ============================================================
 
 def calculate_scores(liquidity, volume, age_seconds):
@@ -186,11 +470,17 @@ def parse_pool(pool, included, network_key):
     relationships = pool.get("relationships", {})
 
     token_map = {}
+
     for item in included:
         if item.get("type") == "token":
-            token_map[item.get("id", "")] = item.get("attributes", {})
+            token_map[item.get("id", "")] = item.get(
+                "attributes", {}
+            )
 
-    base_data = relationships.get("base_token", {}).get("data") or {}
+    base_data = (
+        relationships.get("base_token", {}).get("data") or {}
+    )
+
     base_id = base_data.get("id", "")
     token = token_map.get(base_id, {})
 
@@ -198,24 +488,49 @@ def parse_pool(pool, included, network_key):
     token_address = token.get("address", "")
 
     pool_name = attributes.get("name", "Unknown Pool")
-    token_name = token.get("name") or pool_name.split(" / ")[0].strip()
-    token_symbol = token.get("symbol") or token_name[:12]
+    token_name = (
+        token.get("name")
+        or pool_name.split(" / ")[0].strip()
+    )
 
-    liquidity = safe_number(attributes.get("reserve_in_usd"))
+    token_symbol = (
+        token.get("symbol")
+        or token_name[:12]
+    )
+
+    liquidity = safe_number(
+        attributes.get("reserve_in_usd")
+    )
 
     volume_data = attributes.get("volume_usd", {})
+
     if not isinstance(volume_data, dict):
         volume_data = {}
 
     volume = safe_number(volume_data.get("h24"))
-    price = safe_number(attributes.get("base_token_price_usd"))
 
-    market_cap = safe_number(attributes.get("market_cap_usd"))
+    price = safe_number(
+        attributes.get("base_token_price_usd")
+    )
+
+    market_cap = safe_number(
+        attributes.get("market_cap_usd")
+    )
+
     if market_cap <= 0:
-        market_cap = safe_number(attributes.get("fdv_usd"))
+        market_cap = safe_number(
+            attributes.get("fdv_usd")
+        )
 
-    age_seconds = get_age_seconds(attributes.get("pool_created_at"))
-    score, risk = calculate_scores(liquidity, volume, age_seconds)
+    age_seconds = get_age_seconds(
+        attributes.get("pool_created_at")
+    )
+
+    score, risk = calculate_scores(
+        liquidity,
+        volume,
+        age_seconds
+    )
 
     network = NETWORKS[network_key]
 
@@ -237,19 +552,31 @@ def parse_pool(pool, included, network_key):
         "securityStatus": "NOT CHECKED",
         "securityRisk": None,
         "securityWarnings": [],
-        "explorer": network["explorer"] + quote(str(token_address), safe=""),
-        "dex": "https://dexscreener.com/" + network["gecko"] + "/" + quote(str(pool_address), safe="")
+        "explorer": (
+            network["explorer"]
+            + quote(str(token_address), safe="")
+        ),
+        "dex": (
+            "https://dexscreener.com/"
+            + network["gecko"]
+            + "/"
+            + quote(str(pool_address), safe="")
+        )
     }
 
 
 def fetch_network_pools(network_key):
     network = NETWORKS[network_key]
+
     url = (
-        GECKO + "/networks/" + network["gecko"] +
-        "/new_pools?include=base_token,quote_token"
+        GECKO
+        + "/networks/"
+        + network["gecko"]
+        + "/new_pools?include=base_token,quote_token"
     )
 
     payload = api_get(url)
+
     data = payload.get("data", [])
     included = payload.get("included", [])
 
@@ -257,9 +584,15 @@ def fetch_network_pools(network_key):
 
     for pool in data[:MAX_POOLS_PER_CHAIN]:
         try:
-            item = parse_pool(pool, included, network_key)
+            item = parse_pool(
+                pool,
+                included,
+                network_key
+            )
+
             if item["tokenAddress"] and item["address"]:
                 results.append(item)
+
         except Exception as error:
             print("Pool parsing error:", error)
 
@@ -278,14 +611,24 @@ def market_data_worker():
         for network_key in NETWORKS:
             try:
                 results = fetch_network_pools(network_key)
+
                 all_pools.extend(results)
-                errors.pop(network_key, None)
-                print(network_key, "updated:", len(results), "pools")
+                print(
+                    network_key,
+                    "updated:",
+                    len(results),
+                    "pools"
+                )
 
             except Exception as error:
                 message = str(error)[:250]
                 errors[network_key] = message
-                print(network_key, "data error:", message)
+
+                print(
+                    network_key,
+                    "data error:",
+                    message
+                )
 
         with cache_lock:
             if all_pools:
@@ -302,6 +645,7 @@ def market_data_worker():
                 MAX_RETRY_SECONDS,
                 max(60, retry_seconds * 2)
             )
+
             time.sleep(retry_seconds)
 
 
@@ -314,14 +658,22 @@ def search_tokens(query, network_key):
         raise ValueError("Unsupported network.")
 
     query = query.strip()[:100]
+
     if len(query) < 2:
-        raise ValueError("Enter at least two characters.")
+        raise ValueError(
+            "Enter at least two characters."
+        )
 
     network = NETWORKS[network_key]
 
-    url = GECKO + "/search/pools?query=" + quote(query, safe="")
+    url = (
+        GECKO
+        + "/search/pools?query="
+        + quote(query, safe="")
+    )
 
     payload = api_get(url)
+
     included = payload.get("included", [])
     data = payload.get("data", [])
 
@@ -329,10 +681,16 @@ def search_tokens(query, network_key):
 
     for pool in data:
         try:
-            item = parse_pool(pool, included, network_key)
+            item = parse_pool(
+                pool,
+                included,
+                network_key
+            )
 
-            # Search results can include other networks.
-            pool_id = str(pool.get("id", "")).lower()
+            pool_id = str(
+                pool.get("id", "")
+            ).lower()
+
             expected = network["gecko"].lower()
 
             if not pool_id.startswith(expected + "_"):
@@ -353,7 +711,7 @@ def search_tokens(query, network_key):
 
 
 # ============================================================
-# BUYER SECURITY ANALYSIS
+# GOPLUS EVM SECURITY ANALYSIS
 # ============================================================
 
 def analyze_evm_security(network_key, token_address):
@@ -361,23 +719,33 @@ def analyze_evm_security(network_key, token_address):
     chain_id = network["chain_id"]
 
     url = (
-        GOPLUS + "/token_security/" + chain_id +
-        "?contract_addresses=" + quote(token_address, safe="")
+        GOPLUS
+        + "/token_security/"
+        + chain_id
+        + "?contract_addresses="
+        + quote(token_address, safe="")
     )
 
     payload = api_get(url)
+
     result = payload.get("result", {})
 
     if not isinstance(result, dict):
-        raise ValueError("Unexpected GoPlus response.")
+        raise ValueError(
+            "Unexpected GoPlus response."
+        )
 
-    token_data = result.get(token_address.lower())
+    token_data = result.get(
+        token_address.lower()
+    )
 
     if not token_data:
         token_data = result.get(token_address)
 
     if not isinstance(token_data, dict):
-        raise ValueError("Security information not returned.")
+        raise ValueError(
+            "Security information not returned."
+        )
 
     warnings = []
     risk = 0
@@ -386,52 +754,152 @@ def analyze_evm_security(network_key, token_address):
     def flag(name, description, points):
         nonlocal risk
 
-        value = str(token_data.get(name, "")).lower()
+        value = str(
+            token_data.get(name, "")
+        ).lower()
 
         if value in ("1", "true", "yes"):
             warnings.append(description)
             risk += points
+
             checks.append({
                 "name": description,
                 "status": "WARNING"
             })
+
         elif value in ("0", "false", "no"):
             checks.append({
                 "name": description,
                 "status": "PASSED"
             })
+
         else:
             checks.append({
                 "name": description,
                 "status": "UNKNOWN"
             })
 
-    flag("is_honeypot", "Honeypot detected", 60)
-    flag("cannot_buy", "Buying restricted", 50)
-    flag("cannot_sell_all", "Selling restrictions detected", 40)
-    flag("is_mintable", "Token can be minted", 20)
-    flag("hidden_owner", "Hidden owner detected", 30)
-    flag("can_take_back_ownership", "Ownership can be reclaimed", 30)
-    flag("owner_change_balance", "Owner can change balances", 45)
-    flag("transfer_pausable", "Transfers can be paused", 20)
-    flag("is_blacklisted", "Blacklist function detected", 20)
-    flag("is_open_source", "Contract source not verified", 15)
-    flag("is_proxy", "Proxy contract detected", 5)
+    flag(
+        "is_honeypot",
+        "Honeypot detected",
+        60
+    )
 
-    buy_tax = safe_number(token_data.get("buy_tax"))
-    sell_tax = safe_number(token_data.get("sell_tax"))
+    flag(
+        "cannot_buy",
+        "Buying restricted",
+        50
+    )
+
+    flag(
+        "cannot_sell_all",
+        "Selling restrictions detected",
+        40
+    )
+
+    flag(
+        "is_mintable",
+        "Token can be minted",
+        20
+    )
+
+    flag(
+        "hidden_owner",
+        "Hidden owner detected",
+        30
+    )
+
+    flag(
+        "can_take_back_ownership",
+        "Ownership can be reclaimed",
+        30
+    )
+
+    flag(
+        "owner_change_balance",
+        "Owner can change balances",
+        45
+    )
+
+    flag(
+        "transfer_pausable",
+        "Transfers can be paused",
+        20
+    )
+
+    flag(
+        "is_blacklisted",
+        "Blacklist function detected",
+        20
+    )
+
+    # IMPORTANT:
+    # GoPlus is_open_source has opposite polarity.
+    # 1 means source is verified/open.
+    # 0 means source is not verified.
+
+    open_source = str(
+        token_data.get("is_open_source", "")
+    ).lower()
+
+    if open_source in ("1", "true", "yes"):
+        checks.append({
+            "name": "Contract source verified",
+            "status": "PASSED"
+        })
+
+    elif open_source in ("0", "false", "no"):
+        warnings.append(
+            "Contract source is not verified"
+        )
+
+        risk += 15
+
+        checks.append({
+            "name": "Contract source verified",
+            "status": "WARNING"
+        })
+
+    else:
+        checks.append({
+            "name": "Contract source verified",
+            "status": "UNKNOWN"
+        })
+
+    flag(
+        "is_proxy",
+        "Proxy contract detected",
+        5
+    )
+
+    buy_tax = safe_number(
+        token_data.get("buy_tax")
+    )
+
+    sell_tax = safe_number(
+        token_data.get("sell_tax")
+    )
 
     if buy_tax > 10:
-        warnings.append("High buy tax: " + str(buy_tax) + "%")
+        warnings.append(
+            "High buy tax: " + str(buy_tax) + "%"
+        )
+
         risk += 20
 
     if sell_tax > 10:
-        warnings.append("High sell tax: " + str(sell_tax) + "%")
+        warnings.append(
+            "High sell tax: " + str(sell_tax) + "%"
+        )
+
         risk += 25
 
     if buy_tax > 50 or sell_tax > 50:
         risk += 20
-        warnings.append("Extremely high transaction tax")
+
+        warnings.append(
+            "Extremely high transaction tax"
+        )
 
     risk = clamp(risk)
 
@@ -455,32 +923,54 @@ def analyze_evm_security(network_key, token_address):
     }
 
 
+# ============================================================
+# RUGCHECK SOLANA SECURITY ANALYSIS
+# ============================================================
+
 def analyze_solana_security(token_address):
-    url = RUGCHECK + "/tokens/" + quote(token_address, safe="") + "/report"
+    url = (
+        RUGCHECK
+        + "/tokens/"
+        + quote(token_address, safe="")
+        + "/report"
+    )
 
     payload = api_get(url)
 
     if not isinstance(payload, dict):
-        raise ValueError("Unexpected RugCheck response.")
+        raise ValueError(
+            "Unexpected RugCheck response."
+        )
 
     warnings = []
     checks = []
     risk = 0
 
     token_data = payload.get("token", {})
+
     if not isinstance(token_data, dict):
         token_data = {}
 
-    mint_authority = token_data.get("mintAuthority")
-    freeze_authority = token_data.get("freezeAuthority")
+    mint_authority = token_data.get(
+        "mintAuthority"
+    )
+
+    freeze_authority = token_data.get(
+        "freezeAuthority"
+    )
 
     if mint_authority:
-        warnings.append("Mint authority is still enabled")
+        warnings.append(
+            "Mint authority is still enabled"
+        )
+
         checks.append({
             "name": "Mint authority",
             "status": "WARNING"
         })
+
         risk += 25
+
     else:
         checks.append({
             "name": "Mint authority",
@@ -488,12 +978,17 @@ def analyze_solana_security(token_address):
         })
 
     if freeze_authority:
-        warnings.append("Freeze authority is still enabled")
+        warnings.append(
+            "Freeze authority is still enabled"
+        )
+
         checks.append({
             "name": "Freeze authority",
             "status": "WARNING"
         })
+
         risk += 25
+
     else:
         checks.append({
             "name": "Freeze authority",
@@ -507,37 +1002,46 @@ def analyze_solana_security(token_address):
             continue
 
         description = str(
-            item.get("description") or item.get("name") or "Detected risk"
+            item.get("description")
+            or item.get("name")
+            or "Detected risk"
         )[:200]
 
-        level = str(item.get("level", "")).lower()
+        level = str(
+            item.get("level", "")
+        ).lower()
 
         warnings.append(description)
 
         if level in ("danger", "critical", "high"):
             risk += 20
+
         elif level in ("warn", "warning", "medium"):
             risk += 10
+
         else:
             risk += 5
 
-    rugcheck_score = payload.get("score_normalised")
+    # Do not mix the provider's raw score into our own
+    # risk score without verified scale and direction.
+
+    rugcheck_score = payload.get(
+        "score_normalised"
+    )
 
     if rugcheck_score is None:
-        rugcheck_score = payload.get("score_normalized")
-
-    # Do not assume the raw RugCheck score has the same scale
-    # as our own 0-100 security risk score.
-    if rugcheck_score is not None:
-        rugcheck_score = safe_number(rugcheck_score)
-        risk = max(risk, clamp(rugcheck_score))
+        rugcheck_score = payload.get(
+            "score_normalized"
+        )
 
     risk = clamp(risk)
 
     if risk >= 60:
         level = "HIGH RISK"
+
     elif risk >= 30:
         level = "CAUTION"
+
     else:
         level = "LOW DETECTED RISK"
 
@@ -549,9 +1053,17 @@ def analyze_solana_security(token_address):
         "warnings": warnings[:30],
         "checks": checks,
         "rugcheckScore": rugcheck_score,
-        "source": "RugCheck Solana Token Report"
+        "source": "RugCheck Solana Token Report",
+        "scoreNote": (
+            "RugCheck provider score is displayed separately "
+            "and is not mixed into the CoinSentraAI risk score."
+        )
     }
 
+
+# ============================================================
+# COMPLETE TOKEN ANALYSIS
+# ============================================================
 
 def perform_analysis(network_key, token_address):
     if network_key not in NETWORKS:
@@ -562,11 +1074,19 @@ def perform_analysis(network_key, token_address):
     if not token_address or len(token_address) > 100:
         raise ValueError("Invalid token address.")
 
-    # Only accept a basic safe address format.
-    if not re.fullmatch(r"[A-Za-z0-9]{20,100}", token_address):
-        raise ValueError("Invalid token address format.")
+    if not re.fullmatch(
+        r"[A-Za-z0-9]{20,100}",
+        token_address
+    ):
+        raise ValueError(
+            "Invalid token address format."
+        )
 
-    cache_key = network_key + ":" + token_address.lower()
+    cache_key = (
+        network_key
+        + ":"
+        + token_address.lower()
+    )
 
     with analysis_lock:
         cached = analysis_cache.get(cache_key)
@@ -575,38 +1095,55 @@ def perform_analysis(network_key, token_address):
             return cached["data"]
 
     if network_key == "solana":
-        security = analyze_solana_security(token_address)
+        security = analyze_solana_security(
+            token_address
+        )
     else:
-        security = analyze_evm_security(network_key, token_address)
+        security = analyze_evm_security(
+            network_key,
+            token_address
+        )
 
     with cache_lock:
         matching = [
             p for p in cached_pools
-            if p["network"] == network_key
-            and p["tokenAddress"].lower() == token_address.lower()
+            if (
+                p["network"] == network_key
+                and p["tokenAddress"].lower()
+                == token_address.lower()
+            )
         ]
 
     if matching:
-        market = max(matching, key=lambda p: p["liquidity"])
+        market = max(
+            matching,
+            key=lambda p: p["liquidity"]
+        )
     else:
         market = None
 
-    opportunity = market["score"] if market else None
-    market_risk = market["riskScore"] if market else None
+    opportunity = (
+        market["score"] if market else None
+    )
 
-    if security["available"]:
-        security_risk = security["riskScore"]
-    else:
-        security_risk = None
+    market_risk = (
+        market["riskScore"] if market else None
+    )
+
+    security_risk = security.get("riskScore")
 
     if security_risk is None:
         assessment = "SECURITY DATA UNAVAILABLE"
+
     elif security_risk >= 60:
         assessment = "HIGH RISK"
+
     elif security_risk >= 30:
         assessment = "CAUTION"
+
     elif market and market["liquidity"] < 1000:
         assessment = "LOW LIQUIDITY"
+
     else:
         assessment = "NO MAJOR FLAGS DETECTED"
 
@@ -625,9 +1162,21 @@ def perform_analysis(network_key, token_address):
             "This is automated screening, not a complete security audit.",
             "A low detected risk does not prove a token is safe.",
             "Security providers may have incomplete or delayed information.",
-            "Opportunity scores are not price predictions or buy recommendations."
+            "Opportunity scores are not price predictions or buy recommendations.",
+            "Security risk score is based on detected flags, not a guarantee."
         ]
     }
+
+    # Save to Neon. A database failure must not
+    # prevent the user receiving the research report.
+
+    save_security_report(
+        network_key,
+        token_address,
+        security
+    )
+
+    save_token_scan(report)
 
     with analysis_lock:
         analysis_cache[cache_key] = {
@@ -648,7 +1197,7 @@ HTML = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CoinSentraAI Buyer Beta</title>
+<title>CoinSentraAI PRO</title>
 
 <style>
 *{box-sizing:border-box}
@@ -665,6 +1214,7 @@ header{
 .status{font-size:11px;color:#75efb0;margin-top:12px}
 main{max-width:1150px;margin:auto;padding:16px}
 h2{font-size:19px;margin:22px 0 12px}
+h3{font-size:15px;margin-top:20px}
 .stats{
  display:grid;grid-template-columns:repeat(2,1fr);
  gap:10px;margin-bottom:18px
@@ -734,7 +1284,7 @@ footer{text-align:center;padding:25px;color:#777892;font-size:11px;line-height:1
 <header>
  <div class="logo">CoinSentraAI</div>
  <div class="subtitle">MULTI-CHAIN AI CRYPTO INTELLIGENCE</div>
- <div class="status" id="status">● STARTING BUYER BETA</div>
+ <div class="status" id="status">● STARTING BUYER PRO</div>
 </header>
 
 <main>
@@ -759,7 +1309,7 @@ footer{text-align:center;padding:25px;color:#777892;font-size:11px;line-height:1
  </div>
 
  <div class="notice">
-  <strong>CoinSentraAI Buyer Beta 6.0</strong><br>
+  <strong>CoinSentraAI Buyer PRO — Development Version</strong><br>
   Discover new tokens on Solana, Ethereum, BNB Chain and Base.
   Research liquidity, volume and security warnings before making
   your own decisions.
@@ -812,7 +1362,9 @@ footer{text-align:center;padding:25px;color:#777892;font-size:11px;line-height:1
     <option value="bnb">BNB Chain</option>
     <option value="base">Base</option>
    </select>
+
    <input id="query" placeholder="Token name, symbol or contract address">
+
    <button class="primary" onclick="searchTokens()">Search</button>
   </div>
 
@@ -835,7 +1387,7 @@ footer{text-align:center;padding:25px;color:#777892;font-size:11px;line-height:1
 </main>
 
 <footer>
- CoinSentraAI Buyer Beta 6.0<br>
+ CoinSentraAI Buyer PRO Development Version<br>
  Market data: GeckoTerminal<br>
  EVM security: GoPlus<br>
  Solana security: RugCheck<br>
@@ -853,37 +1405,55 @@ function num(v){
 
 function money(v){
  v = num(v);
+
  if(v >= 1e9) return "$" + (v/1e9).toFixed(2) + "B";
  if(v >= 1e6) return "$" + (v/1e6).toFixed(2) + "M";
  if(v >= 1000) return "$" + (v/1000).toFixed(2) + "K";
+
  return "$" + v.toFixed(v < 1 ? 6 : 2);
 }
 
 function esc(v){
  return String(v ?? "").replace(/[&<>"']/g,c=>({
- "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+ "&":"&amp;",
+ "<":"&lt;",
+ ">":"&gt;",
+ '"':"&quot;",
+ "'":"&#39;"
  })[c]);
 }
 
 async function loadPools(){
  if(loading) return;
+
  loading = true;
+
  document.getElementById("status").textContent =
   "● UPDATING FOUR NETWORKS";
 
  try{
-  const response = await fetch("/api/pools",{cache:"no-store"});
+  const response = await fetch(
+   "/api/pools",
+   {cache:"no-store"}
+  );
+
   const data = await response.json();
 
-  if(!response.ok || !data.ok) throw new Error(data.error || "Unavailable");
+  if(!response.ok || !data.ok){
+   throw new Error(data.error || "Unavailable");
+  }
 
   pools = data.pools || [];
 
-  document.getElementById("total").textContent = pools.length;
+  document.getElementById("total").textContent =
+   pools.length;
+
   document.getElementById("sol").textContent =
    pools.filter(p=>p.network==="solana").length;
+
   document.getElementById("evm").textContent =
    pools.filter(p=>p.network!=="solana").length;
+
   document.getElementById("opportunities").textContent =
    pools.filter(p=>p.score>=70).length;
 
@@ -894,8 +1464,16 @@ async function loadPools(){
 
   document.getElementById("message").textContent =
    "Last successful update: " +
-   (data.updated ? new Date(data.updated).toLocaleString() : "Not yet available") +
-   (errors.length ? ". Networks with errors: " + errors.join(", ") : "") +
+   (
+    data.updated
+    ? new Date(data.updated).toLocaleString()
+    : "Not yet available"
+   ) +
+   (
+    errors.length
+    ? ". Networks with errors: " + errors.join(", ")
+    : ""
+   ) +
    ". Data refresh approximately every 90 seconds.";
 
   renderPools();
@@ -903,8 +1481,10 @@ async function loadPools(){
  }catch(e){
   document.getElementById("status").textContent =
    "● DATA SERVICE ISSUE";
+
   document.getElementById("message").textContent =
    "Market data unavailable: " + e.message;
+
  }finally{
   loading = false;
  }
@@ -912,6 +1492,7 @@ async function loadPools(){
 
 function tokenCard(p){
  const risk = num(p.riskScore);
+
  let badge = "WATCH";
  let cls = "yellow";
 
@@ -928,9 +1509,12 @@ function tokenCard(p){
   <div class="token-top">
    <div>
     <div class="token-name">${esc(p.name)}</div>
-    <div class="token-symbol">${esc(p.symbol)} · ${esc(p.networkName)}</div>
+    <div class="token-symbol">
+     ${esc(p.symbol)} · ${esc(p.networkName)}
+    </div>
     <span class="badge ${cls}">${badge}</span>
    </div>
+
    <div>
     <div class="score">${num(p.score)}/100</div>
     <div class="score-label">OPPORTUNITY</div>
@@ -942,33 +1526,45 @@ function tokenCard(p){
     <div class="metric-label">Price</div>
     <div class="metric-value">${money(p.price)}</div>
    </div>
+
    <div class="metric">
     <div class="metric-label">Liquidity</div>
     <div class="metric-value">${money(p.liquidity)}</div>
    </div>
+
    <div class="metric">
     <div class="metric-label">24h Volume</div>
     <div class="metric-value">${money(p.volume)}</div>
    </div>
+
    <div class="metric">
     <div class="metric-label">Market Cap / FDV</div>
     <div class="metric-value">${money(p.marketCap)}</div>
    </div>
+
    <div class="metric">
     <div class="metric-label">Pool Age</div>
     <div class="metric-value">${esc(p.age)}</div>
    </div>
+
    <div class="metric">
     <div class="metric-label">Market Risk</div>
     <div class="metric-value">${risk}/100</div>
    </div>
   </div>
 
-  <div class="address">Contract: ${esc(p.tokenAddress)}</div>
+  <div class="address">
+   Contract: ${esc(p.tokenAddress)}
+  </div>
 
   <div class="links">
-   <a href="${esc(p.dex)}" target="_blank" rel="noopener">DEX Screener</a>
-   <a href="${esc(p.explorer)}" target="_blank" rel="noopener">Blockchain Explorer</a>
+   <a href="${esc(p.dex)}" target="_blank" rel="noopener">
+    DEX Screener
+   </a>
+
+   <a href="${esc(p.explorer)}" target="_blank" rel="noopener">
+    Blockchain Explorer
+   </a>
   </div>
 
   <button class="analyze"
@@ -985,49 +1581,88 @@ function renderPools(){
 
  let list = pools.slice();
 
- if(network!=="all") list=list.filter(p=>p.network===network);
+ if(network!=="all"){
+  list=list.filter(p=>p.network===network);
+ }
 
- if(filter==="opportunities") list=list.filter(p=>p.score>=70);
- if(filter==="risk") list=list.filter(p=>p.riskScore>=60);
- if(filter==="liquid") list=list.filter(p=>p.liquidity>=1000);
+ if(filter==="opportunities"){
+  list=list.filter(p=>p.score>=70);
+ }
 
- if(sort==="score") list.sort((a,b)=>b.score-a.score);
- if(sort==="liquidity") list.sort((a,b)=>b.liquidity-a.liquidity);
- if(sort==="volume") list.sort((a,b)=>b.volume-a.volume);
- if(sort==="age") list.sort((a,b)=>a.ageSeconds-b.ageSeconds);
+ if(filter==="risk"){
+  list=list.filter(p=>p.riskScore>=60);
+ }
+
+ if(filter==="liquid"){
+  list=list.filter(p=>p.liquidity>=1000);
+ }
+
+ if(sort==="score"){
+  list.sort((a,b)=>b.score-a.score);
+ }
+
+ if(sort==="liquidity"){
+  list.sort((a,b)=>b.liquidity-a.liquidity);
+ }
+
+ if(sort==="volume"){
+  list.sort((a,b)=>b.volume-a.volume);
+ }
+
+ if(sort==="age"){
+  list.sort((a,b)=>a.ageSeconds-b.ageSeconds);
+ }
 
  document.getElementById("tokens").innerHTML =
-  list.length ? list.map(tokenCard).join("") :
-  '<div class="empty">No matching tokens found.</div>';
+  list.length
+  ? list.map(tokenCard).join("")
+  : '<div class="empty">No matching tokens found.</div>';
 }
 
 async function searchTokens(){
- const network = document.getElementById("searchNetwork").value;
- const query = document.getElementById("query").value.trim();
- const output = document.getElementById("searchResults");
+ const network =
+  document.getElementById("searchNetwork").value;
+
+ const query =
+  document.getElementById("query").value.trim();
+
+ const output =
+  document.getElementById("searchResults");
 
  if(!query){
-  output.textContent = "Enter a token name or contract address.";
+  output.textContent =
+   "Enter a token name or contract address.";
   return;
  }
 
  output.textContent = "Searching market data...";
 
  try{
-  const url = "/api/search?network=" + encodeURIComponent(network) +
-   "&q=" + encodeURIComponent(query);
+  const url =
+   "/api/search?network="
+   + encodeURIComponent(network)
+   + "&q="
+   + encodeURIComponent(query);
 
-  const response = await fetch(url,{cache:"no-store"});
+  const response = await fetch(
+   url,
+   {cache:"no-store"}
+  );
+
   const data = await response.json();
 
-  if(!response.ok || !data.ok) throw new Error(data.error || "Search failed");
+  if(!response.ok || !data.ok){
+   throw new Error(data.error || "Search failed");
+  }
 
-  output.innerHTML = data.results.length ?
-   data.results.map(tokenCard).join("") :
-   '<div class="empty">No matching pools found.</div>';
+  output.innerHTML =
+   data.results.length
+   ? data.results.map(tokenCard).join("")
+   : '<div class="empty">No matching pools found.</div>';
 
  }catch(e){
-  output.textContent = "Search error: " + e.message;
+  output.textContent =
+   "Search error: " + e.message;
  }
 }
 
@@ -1036,49 +1671,81 @@ async function analyzeToken(network,address){
  const content = document.getElementById("reportContent");
 
  box.style.display = "block";
- content.textContent = "Checking token security and market information...";
 
- box.scrollIntoView({behavior:"smooth"});
+ content.textContent =
+  "Checking token security and market information...";
+
+ box.scrollIntoView({
+  behavior:"smooth"
+ });
 
  try{
-  const url = "/api/analyze?network=" + encodeURIComponent(network) +
-   "&address=" + encodeURIComponent(address);
+  const url =
+   "/api/analyze?network="
+   + encodeURIComponent(network)
+   + "&address="
+   + encodeURIComponent(address);
 
-  const response = await fetch(url,{cache:"no-store"});
+  const response = await fetch(
+   url,
+   {cache:"no-store"}
+  );
+
   const data = await response.json();
 
-  if(!response.ok || !data.ok) throw new Error(data.error || "Analysis failed");
+  if(!response.ok || !data.ok){
+   throw new Error(data.error || "Analysis failed");
+  }
 
   const sec = data.security || {};
   const warnings = sec.warnings || [];
   const checks = sec.checks || [];
 
   let html = `
-   <div class="report-title">${esc(data.assessment)}</div>
-   <div class="small">${esc(data.networkName)}</div>
-   <div class="address">${esc(data.tokenAddress)}</div>
+   <div class="report-title">
+    ${esc(data.assessment)}
+   </div>
+
+   <div class="small">
+    ${esc(data.networkName)}
+   </div>
+
+   <div class="address">
+    ${esc(data.tokenAddress)}
+   </div>
 
    <div class="metrics">
     <div class="metric">
      <div class="metric-label">Security Risk</div>
      <div class="metric-value">
-      ${sec.available ? num(sec.riskScore)+"/100" : "Unavailable"}
+      ${sec.available
+       ? num(sec.riskScore)+"/100"
+       : "Unavailable"}
      </div>
     </div>
+
     <div class="metric">
      <div class="metric-label">Security Provider</div>
-     <div class="metric-value">${esc(sec.provider || "None")}</div>
+     <div class="metric-value">
+      ${esc(sec.provider || "None")}
+     </div>
     </div>
+
     <div class="metric">
      <div class="metric-label">Opportunity</div>
      <div class="metric-value">
-      ${data.opportunityScore===null ? "No market data" : data.opportunityScore+"/100"}
+      ${data.opportunityScore===null
+       ? "No market data"
+       : data.opportunityScore+"/100"}
      </div>
     </div>
+
     <div class="metric">
      <div class="metric-label">Market Risk</div>
      <div class="metric-value">
-      ${data.marketRiskScore===null ? "Unknown" : data.marketRiskScore+"/100"}
+      ${data.marketRiskScore===null
+       ? "Unknown"
+       : data.marketRiskScore+"/100"}
      </div>
     </div>
    </div>
@@ -1090,62 +1757,133 @@ async function analyzeToken(network,address){
    if(checks.length){
     html += checks.map(c=>{
      const status = c.status || "UNKNOWN";
-     const cls = status==="PASSED" ? "passed" :
-      status==="WARNING" ? "warning" : "unknown";
 
-     return `<div class="check">
-      ${esc(c.name)}:
-      <strong class="${cls}">${esc(status)}</strong>
-     </div>`;
+     const cls =
+      status==="PASSED"
+      ? "passed"
+      : status==="WARNING"
+      ? "warning"
+      : "unknown";
+
+     return `
+      <div class="check">
+       ${esc(c.name)}:
+       <strong class="${cls}">
+        ${esc(status)}
+       </strong>
+      </div>
+     `;
     }).join("");
    }
 
    if(warnings.length){
     html += "<h3>Detected warnings</h3>";
+
     html += warnings.map(w=>
      `<div class="check warning">⚠ ${esc(w)}</div>`
     ).join("");
+
    }else{
-    html += '<div class="check passed">No warnings returned by this provider. This is not proof of safety.</div>';
+    html += `
+     <div class="check passed">
+      No warnings returned by this provider.
+      This is not proof of safety.
+     </div>
+    `;
    }
 
    if(sec.buyTax!==undefined){
-    html += `<div class="check">
-     Buy tax: ${num(sec.buyTax)}% · Sell tax: ${num(sec.sellTax)}%
-    </div>`;
+    html += `
+     <div class="check">
+      Buy tax: ${num(sec.buyTax)}%
+      · Sell tax: ${num(sec.sellTax)}%
+     </div>
+    `;
    }
+
+   if(sec.rugcheckScore!==undefined &&
+      sec.rugcheckScore!==null){
+    html += `
+     <div class="check">
+      RugCheck provider score:
+      ${esc(sec.rugcheckScore)}
+      <br>
+      <span class="small">
+       Displayed separately; not used in our own risk score.
+      </span>
+     </div>
+    `;
+   }
+
   }else{
-   html += '<div class="check warning">Security data unavailable. Do not treat this token as verified safe.</div>';
+   html += `
+    <div class="check warning">
+     Security data unavailable.
+     Do not treat this token as verified safe.
+    </div>
+   `;
   }
 
   if(data.market){
    html += `
     <h3>Market information</h3>
+
     <div class="metrics">
-     <div class="metric"><div class="metric-label">Liquidity</div>
-      <div class="metric-value">${money(data.market.liquidity)}</div></div>
-     <div class="metric"><div class="metric-label">24h Volume</div>
-      <div class="metric-value">${money(data.market.volume)}</div></div>
-     <div class="metric"><div class="metric-label">Price</div>
-      <div class="metric-value">${money(data.market.price)}</div></div>
-     <div class="metric"><div class="metric-label">Pool Age</div>
-      <div class="metric-value">${esc(data.market.age)}</div></div>
-    </div>`;
+     <div class="metric">
+      <div class="metric-label">Liquidity</div>
+      <div class="metric-value">
+       ${money(data.market.liquidity)}
+      </div>
+     </div>
+
+     <div class="metric">
+      <div class="metric-label">24h Volume</div>
+      <div class="metric-value">
+       ${money(data.market.volume)}
+      </div>
+     </div>
+
+     <div class="metric">
+      <div class="metric-label">Price</div>
+      <div class="metric-value">
+       ${money(data.market.price)}
+      </div>
+     </div>
+
+     <div class="metric">
+      <div class="metric-label">Pool Age</div>
+      <div class="metric-value">
+       ${esc(data.market.age)}
+      </div>
+     </div>
+    </div>
+   `;
+
   }else{
-   html += '<div class="check">No matching market pool was found in the current scanner cache.</div>';
+   html += `
+    <div class="check">
+     No matching market pool was found in the current scanner cache.
+    </div>
+   `;
   }
 
   html += "<h3>Important limitations</h3>";
+
   html += (data.limitations || []).map(x=>
    `<div class="check">${esc(x)}</div>`
   ).join("");
 
-  html += `<div class="small">Report generated: ${esc(data.generated)}</div>`;
+  html += `
+   <div class="small">
+    Report generated: ${esc(data.generated)}
+   </div>
+  `;
 
   content.innerHTML = html;
 
  }catch(e){
-  content.textContent = "Analysis error: " + e.message;
+  content.textContent =
+   "Analysis error: " + e.message;
  }
 }
 
@@ -1167,10 +1905,27 @@ class Handler(BaseHTTPRequestHandler):
         encoded = content.encode("utf-8")
 
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(encoded)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
+
+        self.send_header(
+            "Content-Type",
+            content_type
+        )
+
+        self.send_header(
+            "Content-Length",
+            str(len(encoded))
+        )
+
+        self.send_header(
+            "Cache-Control",
+            "no-store"
+        )
+
+        self.send_header(
+            "X-Content-Type-Options",
+            "nosniff"
+        )
+
         self.end_headers()
 
         self.wfile.write(encoded)
@@ -1178,12 +1933,16 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, data):
         self.send_content(
             status,
-            json.dumps(data, ensure_ascii=False),
+            json.dumps(
+                data,
+                ensure_ascii=False
+            ),
             "application/json; charset=utf-8"
         )
 
     def do_GET(self):
         parsed = urlparse(self.path)
+
         path = parsed.path
         params = parse_qs(parsed.query)
 
@@ -1196,12 +1955,27 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/health":
+            db_status = dict(database_status)
+
             self.send_json(200, {
                 "ok": True,
-                "service": "CoinSentraAI Buyer Beta 6.0",
+                "service": "CoinSentraAI Buyer PRO 6.1",
                 "networks": list(NETWORKS.keys()),
-                "updated": last_success
+                "updated": last_success,
+                "database": db_status
             })
+
+            return
+
+        if path == "/api/database":
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "database": dict(database_status)
+                }
+            )
+
             return
 
         if path == "/api/pools":
@@ -1213,9 +1987,12 @@ class Handler(BaseHTTPRequestHandler):
             if updated_snapshot is None:
                 self.send_json(503, {
                     "ok": False,
-                    "error": "Market data is loading for the first time.",
+                    "error": (
+                        "Market data is loading for the first time."
+                    ),
                     "errors": errors_snapshot
                 })
+
                 return
 
             self.send_json(200, {
@@ -1225,43 +2002,91 @@ class Handler(BaseHTTPRequestHandler):
                 "updated": updated_snapshot,
                 "errors": errors_snapshot
             })
+
             return
 
         if path == "/api/search":
-            network = params.get("network", [""])[0].lower()
-            query = params.get("q", [""])[0]
+            network = params.get(
+                "network",
+                [""]
+            )[0].lower()
+
+            query = params.get(
+                "q",
+                [""]
+            )[0]
 
             try:
-                results = search_tokens(query, network)
+                results = search_tokens(
+                    query,
+                    network
+                )
+
                 self.send_json(200, {
                     "ok": True,
                     "results": results,
                     "count": len(results)
                 })
-            except Exception as error:
-                self.send_json(400, {
-                    "ok": False,
-                    "error": str(error)[:250]
-                })
-            return
 
-        if path == "/api/analyze":
-            network = params.get("network", [""])[0].lower()
-            address = params.get("address", [""])[0]
-
-            try:
-                report = perform_analysis(network, address)
-                self.send_json(200, report)
             except HTTPError as error:
                 self.send_json(502, {
                     "ok": False,
-                    "error": "Security provider HTTP error: " + str(error.code)
+                    "error": (
+                        "Market data provider HTTP error: "
+                        + str(error.code)
+                    )
                 })
+
             except Exception as error:
                 self.send_json(400, {
                     "ok": False,
                     "error": str(error)[:250]
                 })
+
+            return
+
+        if path == "/api/analyze":
+            network = params.get(
+                "network",
+                [""]
+            )[0].lower()
+
+            address = params.get(
+                "address",
+                [""]
+            )[0]
+
+            try:
+                report = perform_analysis(
+                    network,
+                    address
+                )
+
+                self.send_json(200, report)
+
+            except HTTPError as error:
+                self.send_json(502, {
+                    "ok": False,
+                    "error": (
+                        "Security provider HTTP error: "
+                        + str(error.code)
+                    )
+                })
+
+            except URLError:
+                self.send_json(502, {
+                    "ok": False,
+                    "error": (
+                        "Security provider connection unavailable."
+                    )
+                })
+
+            except Exception as error:
+                self.send_json(400, {
+                    "ok": False,
+                    "error": str(error)[:250]
+                })
+
             return
 
         self.send_content(
@@ -1279,10 +2104,35 @@ class Handler(BaseHTTPRequestHandler):
 # ============================================================
 
 def main():
+    print("======================================")
+    print("CoinSentraAI Buyer PRO 6.1")
+    print("======================================")
+
+    print("Checking Neon database...")
+
+    if DATABASE_ENABLED:
+        database_health_check()
+    else:
+        print(
+            "Database driver or DATABASE_URL unavailable."
+        )
+
+    print(
+        "Database status:",
+        database_status["connected"]
+    )
+
+    if database_status["last_error"]:
+        print(
+            "Database message:",
+            database_status["last_error"]
+        )
+
     worker = threading.Thread(
         target=market_data_worker,
         daemon=True
     )
+
     worker.start()
 
     server = ThreadingHTTPServer(
@@ -1291,12 +2141,11 @@ def main():
     )
 
     print("======================================")
-    print("CoinSentraAI Buyer Beta 6.0")
-    print("======================================")
     print("Server running on port:", PORT)
     print("Networks: Solana, Ethereum, BNB, Base")
     print("Market refresh:", REFRESH_SECONDS, "seconds")
     print("Buyer research: ENABLED")
+    print("Neon database:", "ENABLED" if DATABASE_ENABLED else "DISABLED")
     print("Wallet connections: DISABLED")
     print("Automatic purchases: DISABLED")
     print("======================================")
