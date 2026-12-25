@@ -1,1175 +1,1315 @@
-
-import os
 import json
+import os
+import re
 import time
 import threading
-import re
-import html
-import xml.etree.ElementTree as ET
-
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from urllib.parse import urlparse, parse_qs, quote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
-from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.error import HTTPError, URLError
 
-# ==========================================
-# COINSENTRA AI 5.1
-# ==========================================
+# ============================================================
+# COINSENTRA AI BUYER BETA 6.0
+# Multi-chain crypto discovery and buyer research
+# ============================================================
 
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", "8080"))
 
-POOLS_URL = (
-    "https://api.geckoterminal.com/api/v2/"
-    "networks/solana/new_pools"
-)
+GECKO = "https://api.geckoterminal.com/api/v2"
+GOPLUS = "https://api.gopluslabs.io/api/v1"
+RUGCHECK = "https://api.rugcheck.xyz/v1"
 
-NEWS_FEEDS = [
-    ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/?outputType=xml"),
-    ("Cointelegraph", "https://cointelegraph.com/rss"),
-    ("Decrypt", "https://decrypt.co/feed"),
-]
+REQUEST_TIMEOUT = 15
+REFRESH_SECONDS = 90
+MAX_RETRY_SECONDS = 600
+MAX_POOLS_PER_CHAIN = 20
 
-POOL_REFRESH = 120
-NEWS_REFRESH = 300
-TIMEOUT = 15
-
-lock = threading.Lock()
-
-data = {
-    "pools": [],
-    "news": [],
-    "pool_updated": None,
-    "news_updated": None,
-    "pool_error": None,
-    "news_error": None
+NETWORKS = {
+    "solana": {
+        "name": "Solana",
+        "gecko": "solana",
+        "chain_id": None,
+        "explorer": "https://solscan.io/token/"
+    },
+    "ethereum": {
+        "name": "Ethereum",
+        "gecko": "eth",
+        "chain_id": "1",
+        "explorer": "https://etherscan.io/token/"
+    },
+    "bnb": {
+        "name": "BNB Chain",
+        "gecko": "bsc",
+        "chain_id": "56",
+        "explorer": "https://bscscan.com/token/"
+    },
+    "base": {
+        "name": "Base",
+        "gecko": "base",
+        "chain_id": "8453",
+        "explorer": "https://basescan.org/token/"
+    }
 }
 
-
-# ==========================================
-# HELPERS
-# ==========================================
-
-def get_data(url):
-    request = Request(
-        url,
-        headers={
-            "User-Agent": "CoinSentraAI/5.1",
-            "Accept": "*/*"
-        }
-    )
-    with urlopen(request, timeout=TIMEOUT) as response:
-        return response.read()
+cache_lock = threading.Lock()
+cached_pools = []
+last_success = None
+last_errors = {}
+analysis_cache = {}
+analysis_lock = threading.Lock()
 
 
-def number(value):
+# ============================================================
+# GENERAL HELPERS
+# ============================================================
+
+def safe_number(value):
     try:
-        return float(value or 0)
-    except (ValueError, TypeError):
+        result = float(value)
+        if result != result or result in (float("inf"), float("-inf")):
+            return 0.0
+        return result
+    except (TypeError, ValueError):
         return 0.0
 
 
-def clean(value):
-    return html.unescape(
-        re.sub(r"<[^>]*>", " ", str(value or ""))
-    ).strip()
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
 
 
-def parse_date(value):
-    if not value:
-        return None
-
+def get_age_seconds(created_at):
+    if not created_at:
+        return 999999999
     try:
-        date = parsedate_to_datetime(value)
-        if date.tzinfo is None:
-            date = date.replace(tzinfo=timezone.utc)
-        return date.astimezone(timezone.utc).isoformat()
-    except Exception:
-        try:
-            date = datetime.fromisoformat(
-                value.replace("Z", "+00:00")
-            )
-            return date.astimezone(timezone.utc).isoformat()
-        except Exception:
-            return None
+        created = datetime.fromisoformat(
+            str(created_at).replace("Z", "+00:00")
+        )
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        return max(
+            0,
+            int((datetime.now(timezone.utc) - created).total_seconds())
+        )
+    except (ValueError, TypeError):
+        return 999999999
 
 
-# ==========================================
-# AI OPPORTUNITY SCORE
-# ==========================================
+def age_text(seconds):
+    if seconds >= 999999999:
+        return "Unknown"
+    if seconds < 60:
+        return str(seconds) + " sec"
+    if seconds < 3600:
+        return str(seconds // 60) + " min"
+    if seconds < 86400:
+        return str(seconds // 3600) + " hr"
+    return str(seconds // 86400) + " days"
 
-def calculate_score(liquidity, volume, age, buys, sells):
-    score = 35
+
+def api_get(url, extra_headers=None):
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "CoinSentraAI/6.0 BuyerResearch"
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+
+    request = Request(url, headers=headers)
+
+    with urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def clamp(value, minimum=0, maximum=100):
+    return max(minimum, min(maximum, int(round(value))))
+
+
+# ============================================================
+# OPPORTUNITY SCORING
+# This is a market-data heuristic, not a buy signal.
+# ============================================================
+
+def calculate_scores(liquidity, volume, age_seconds):
+    score = 0
+    risk = 0
 
     if liquidity >= 50000:
-        score += 22
+        score += 30
+    elif liquidity >= 20000:
+        score += 25
     elif liquidity >= 10000:
-        score += 16
-    elif liquidity >= 3000:
-        score += 10
+        score += 20
+    elif liquidity >= 5000:
+        score += 15
     elif liquidity >= 1000:
-        score += 5
+        score += 8
     else:
-        score -= 12
+        risk += 35
 
     if volume >= 100000:
-        score += 18
-    elif volume >= 20000:
-        score += 12
+        score += 25
+    elif volume >= 25000:
+        score += 20
     elif volume >= 5000:
-        score += 7
-    elif volume < 500:
-        score -= 8
+        score += 15
+    elif volume >= 1000:
+        score += 8
 
-    if 1 <= age <= 24:
-        score += 10
-    elif age < 1:
-        score += 3
-    elif age > 168:
-        score -= 5
+    if age_seconds <= 300:
+        score += 20
+        risk += 25
+    elif age_seconds <= 1800:
+        score += 18
+        risk += 15
+    elif age_seconds <= 7200:
+        score += 12
+        risk += 8
+    elif age_seconds <= 86400:
+        score += 8
+    else:
+        score += 4
 
-    total = buys + sells
+    if liquidity > 0 and volume > liquidity * 10:
+        risk += 15
 
-    if total > 0:
-        ratio = buys / total
-
-        if ratio >= 0.65:
-            score += 8
-        elif ratio <= 0.35:
-            score -= 8
-
-    return max(0, min(100, int(score)))
-
-
-# ==========================================
-# SOLANA TOKEN SCANNER
-# ==========================================
-
-def update_pools():
-    try:
-        response = get_data(POOLS_URL)
-        result = json.loads(response.decode("utf-8", "replace"))
-
-        now = datetime.now(timezone.utc)
-        pools = []
-
-        for item in result.get("data", []):
-            attributes = item.get("attributes") or {}
-
-            name = clean(attributes.get("name"))
-            address = attributes.get("address", "")
-
-            liquidity = number(attributes.get("reserve_in_usd"))
-
-            volume_data = attributes.get("volume_usd") or {}
-            volume = number(volume_data.get("h24"))
-
-            transactions = (
-                attributes.get("transactions") or {}
-            ).get("h24") or {}
-
-            buys = int(number(transactions.get("buys")))
-            sells = int(number(transactions.get("sells")))
-
-            age = 9999
-            created = attributes.get("pool_created_at")
-
-            if created:
-                try:
-                    created_date = datetime.fromisoformat(
-                        created.replace("Z", "+00:00")
-                    )
-                    age = max(
-                        0,
-                        (now - created_date).total_seconds() / 3600
-                    )
-                except Exception:
-                    pass
-
-            score = calculate_score(
-                liquidity, volume, age, buys, sells
-            )
-
-            risk = max(
-                0,
-                min(
-                    100,
-                    100 - score + (15 if liquidity < 1000 else 0)
-                )
-            )
-
-            if risk >= 60:
-                risk_label = "HIGH"
-            elif risk >= 35:
-                risk_label = "MEDIUM"
-            else:
-                risk_label = "LOW"
-
-            pools.append({
-                "name": name or "Unknown pool",
-                "address": address,
-                "liquidity": round(liquidity, 2),
-                "volume24": round(volume, 2),
-                "buys24": buys,
-                "sells24": sells,
-                "ageHours": round(age, 1) if age < 9999 else None,
-                "score": score,
-                "risk": risk,
-                "riskLabel": risk_label,
-                "dexUrl": (
-                    "https://dexscreener.com/solana/"
-                    + quote(address, safe="")
-                )
-            })
-
-        pools.sort(
-            key=lambda pool: pool["score"],
-            reverse=True
-        )
-
-        with lock:
-            data["pools"] = pools[:40]
-            data["pool_updated"] = datetime.now(
-                timezone.utc
-            ).isoformat()
-            data["pool_error"] = None
-
-        print("CoinSentra: Pools updated:", len(pools))
-
-    except HTTPError as error:
-        message = (
-            "GeckoTerminal rate limit (429). Retrying later."
-            if error.code == 429
-            else f"Pool API HTTP error: {error.code}"
-        )
-
-        with lock:
-            data["pool_error"] = message
-
-        print(message)
-
-    except Exception as error:
-        with lock:
-            data["pool_error"] = (
-                "Pool data temporarily unavailable: "
-                + str(error)[:120]
-            )
-        print("Pool error:", error)
+    return clamp(score), clamp(risk)
 
 
-# ==========================================
-# CRYPTO NEWS SENTIMENT
-# ==========================================
+# ============================================================
+# GECKOTERMINAL DATA
+# ============================================================
 
-def analyze_sentiment(text):
-    text = text.lower()
+def parse_pool(pool, included, network_key):
+    attributes = pool.get("attributes", {})
+    relationships = pool.get("relationships", {})
 
-    positive_words = [
-        "surge", "rally", "bullish", "gain",
-        "approval", "adoption", "partnership",
-        "growth", "breakout", "recovery",
-        "record high", "inflow"
-    ]
+    token_map = {}
+    for item in included:
+        if item.get("type") == "token":
+            token_map[item.get("id", "")] = item.get("attributes", {})
 
-    negative_words = [
-        "crash", "hack", "exploit", "lawsuit",
-        "ban", "bearish", "drop", "loss",
-        "scam", "outage", "liquidation",
-        "fraud", "bankruptcy"
-    ]
+    base_data = relationships.get("base_token", {}).get("data") or {}
+    base_id = base_data.get("id", "")
+    token = token_map.get(base_id, {})
 
-    positive = sum(word in text for word in positive_words)
-    negative = sum(word in text for word in negative_words)
+    pool_address = attributes.get("address", "")
+    token_address = token.get("address", "")
 
-    if positive > negative:
-        return "Positive"
-    if negative > positive:
-        return "Negative"
-    return "Neutral"
+    pool_name = attributes.get("name", "Unknown Pool")
+    token_name = token.get("name") or pool_name.split(" / ")[0].strip()
+    token_symbol = token.get("symbol") or token_name[:12]
+
+    liquidity = safe_number(attributes.get("reserve_in_usd"))
+
+    volume_data = attributes.get("volume_usd", {})
+    if not isinstance(volume_data, dict):
+        volume_data = {}
+
+    volume = safe_number(volume_data.get("h24"))
+    price = safe_number(attributes.get("base_token_price_usd"))
+
+    market_cap = safe_number(attributes.get("market_cap_usd"))
+    if market_cap <= 0:
+        market_cap = safe_number(attributes.get("fdv_usd"))
+
+    age_seconds = get_age_seconds(attributes.get("pool_created_at"))
+    score, risk = calculate_scores(liquidity, volume, age_seconds)
+
+    network = NETWORKS[network_key]
+
+    return {
+        "network": network_key,
+        "networkName": network["name"],
+        "name": str(token_name)[:100],
+        "symbol": str(token_symbol)[:30],
+        "address": str(pool_address),
+        "tokenAddress": str(token_address),
+        "price": price,
+        "liquidity": liquidity,
+        "volume": volume,
+        "marketCap": market_cap,
+        "ageSeconds": age_seconds,
+        "age": age_text(age_seconds),
+        "score": score,
+        "riskScore": risk,
+        "securityStatus": "NOT CHECKED",
+        "securityRisk": None,
+        "securityWarnings": [],
+        "explorer": network["explorer"] + quote(str(token_address), safe=""),
+        "dex": "https://dexscreener.com/" + network["gecko"] + "/" + quote(str(pool_address), safe="")
+    }
 
 
-# ==========================================
-# CRYPTO NEWS RSS
-# ==========================================
+def fetch_network_pools(network_key):
+    network = NETWORKS[network_key]
+    url = (
+        GECKO + "/networks/" + network["gecko"] +
+        "/new_pools?include=base_token,quote_token"
+    )
 
-def update_news():
-    news_items = []
-    errors = []
+    payload = api_get(url)
+    data = payload.get("data", [])
+    included = payload.get("included", [])
 
-    for source, url in NEWS_FEEDS:
+    results = []
+
+    for pool in data[:MAX_POOLS_PER_CHAIN]:
         try:
-            response = get_data(url)
-            root = ET.fromstring(response)
-
-            # Standard RSS
-            for item in root.findall(".//item"):
-                title = clean(item.findtext("title"))
-                link = (item.findtext("link") or "").strip()
-
-                summary = clean(
-                    item.findtext("description")
-                )[:350]
-
-                published = parse_date(
-                    item.findtext("pubDate")
-                    or item.findtext("date")
-                )
-
-                if title and link:
-                    news_items.append({
-                        "title": title[:220],
-                        "summary": summary,
-                        "link": link,
-                        "source": source,
-                        "published": published,
-                        "sentiment": analyze_sentiment(
-                            title + " " + summary
-                        )
-                    })
-
-            # Atom feeds
-            namespace = {
-                "a": "http://www.w3.org/2005/Atom"
-            }
-
-            for item in root.findall(".//a:entry", namespace):
-                title = clean(
-                    item.findtext(
-                        "a:title",
-                        default="",
-                        namespaces=namespace
-                    )
-                )
-
-                summary = clean(
-                    item.findtext(
-                        "a:summary",
-                        default="",
-                        namespaces=namespace
-                    )
-                )[:350]
-
-                link_element = item.find("a:link", namespace)
-
-                link = (
-                    link_element.attrib.get("href", "")
-                    if link_element is not None
-                    else ""
-                )
-
-                published = parse_date(
-                    item.findtext(
-                        "a:published",
-                        default="",
-                        namespaces=namespace
-                    )
-                )
-
-                if title and link:
-                    news_items.append({
-                        "title": title[:220],
-                        "summary": summary,
-                        "link": link,
-                        "source": source,
-                        "published": published,
-                        "sentiment": analyze_sentiment(
-                            title + " " + summary
-                        )
-                    })
-
+            item = parse_pool(pool, included, network_key)
+            if item["tokenAddress"] and item["address"]:
+                results.append(item)
         except Exception as error:
-            errors.append(source)
-            print("News source error:", source, error)
+            print("Pool parsing error:", error)
 
-    # Remove duplicate headlines
-    unique = []
-    seen = set()
+    return results
 
-    for item in news_items:
-        key = re.sub(
-            r"[^a-z0-9]",
-            "",
-            item["title"].lower()
-        )
 
-        if key and key not in seen:
-            seen.add(key)
-            unique.append(item)
+def market_data_worker():
+    global cached_pools, last_success, last_errors
 
-    unique.sort(
-        key=lambda item: item.get("published") or "",
+    retry_seconds = REFRESH_SECONDS
+
+    while True:
+        errors = {}
+        all_pools = []
+
+        for network_key in NETWORKS:
+            try:
+                results = fetch_network_pools(network_key)
+                all_pools.extend(results)
+                errors.pop(network_key, None)
+                print(network_key, "updated:", len(results), "pools")
+
+            except Exception as error:
+                message = str(error)[:250]
+                errors[network_key] = message
+                print(network_key, "data error:", message)
+
+        with cache_lock:
+            if all_pools:
+                cached_pools = all_pools
+                last_success = utc_now()
+
+            last_errors = errors
+
+        if all_pools:
+            retry_seconds = REFRESH_SECONDS
+            time.sleep(REFRESH_SECONDS)
+        else:
+            retry_seconds = min(
+                MAX_RETRY_SECONDS,
+                max(60, retry_seconds * 2)
+            )
+            time.sleep(retry_seconds)
+
+
+# ============================================================
+# TOKEN SEARCH
+# ============================================================
+
+def search_tokens(query, network_key):
+    if network_key not in NETWORKS:
+        raise ValueError("Unsupported network.")
+
+    query = query.strip()[:100]
+    if len(query) < 2:
+        raise ValueError("Enter at least two characters.")
+
+    network = NETWORKS[network_key]
+
+    url = GECKO + "/search/pools?query=" + quote(query, safe="")
+
+    payload = api_get(url)
+    included = payload.get("included", [])
+    data = payload.get("data", [])
+
+    results = []
+
+    for pool in data:
+        try:
+            item = parse_pool(pool, included, network_key)
+
+            # Search results can include other networks.
+            pool_id = str(pool.get("id", "")).lower()
+            expected = network["gecko"].lower()
+
+            if not pool_id.startswith(expected + "_"):
+                continue
+
+            if item["tokenAddress"]:
+                results.append(item)
+
+        except Exception:
+            continue
+
+    results.sort(
+        key=lambda item: item["liquidity"],
         reverse=True
     )
 
-    with lock:
-        if unique:
-            data["news"] = unique[:30]
-            data["news_updated"] = datetime.now(
-                timezone.utc
-            ).isoformat()
+    return results[:15]
 
-            data["news_error"] = (
-                "Some news sources unavailable."
-                if errors else None
-            )
+
+# ============================================================
+# BUYER SECURITY ANALYSIS
+# ============================================================
+
+def analyze_evm_security(network_key, token_address):
+    network = NETWORKS[network_key]
+    chain_id = network["chain_id"]
+
+    url = (
+        GOPLUS + "/token_security/" + chain_id +
+        "?contract_addresses=" + quote(token_address, safe="")
+    )
+
+    payload = api_get(url)
+    result = payload.get("result", {})
+
+    if not isinstance(result, dict):
+        raise ValueError("Unexpected GoPlus response.")
+
+    token_data = result.get(token_address.lower())
+
+    if not token_data:
+        token_data = result.get(token_address)
+
+    if not isinstance(token_data, dict):
+        raise ValueError("Security information not returned.")
+
+    warnings = []
+    risk = 0
+    checks = []
+
+    def flag(name, description, points):
+        nonlocal risk
+
+        value = str(token_data.get(name, "")).lower()
+
+        if value in ("1", "true", "yes"):
+            warnings.append(description)
+            risk += points
+            checks.append({
+                "name": description,
+                "status": "WARNING"
+            })
+        elif value in ("0", "false", "no"):
+            checks.append({
+                "name": description,
+                "status": "PASSED"
+            })
         else:
-            data["news_error"] = (
-                "News feeds temporarily unavailable."
-            )
+            checks.append({
+                "name": description,
+                "status": "UNKNOWN"
+            })
 
-    print("CoinSentra: News headlines:", len(unique))
+    flag("is_honeypot", "Honeypot detected", 60)
+    flag("cannot_buy", "Buying restricted", 50)
+    flag("cannot_sell_all", "Selling restrictions detected", 40)
+    flag("is_mintable", "Token can be minted", 20)
+    flag("hidden_owner", "Hidden owner detected", 30)
+    flag("can_take_back_ownership", "Ownership can be reclaimed", 30)
+    flag("owner_change_balance", "Owner can change balances", 45)
+    flag("transfer_pausable", "Transfers can be paused", 20)
+    flag("is_blacklisted", "Blacklist function detected", 20)
+    flag("is_open_source", "Contract source not verified", 15)
+    flag("is_proxy", "Proxy contract detected", 5)
+
+    buy_tax = safe_number(token_data.get("buy_tax"))
+    sell_tax = safe_number(token_data.get("sell_tax"))
+
+    if buy_tax > 10:
+        warnings.append("High buy tax: " + str(buy_tax) + "%")
+        risk += 20
+
+    if sell_tax > 10:
+        warnings.append("High sell tax: " + str(sell_tax) + "%")
+        risk += 25
+
+    if buy_tax > 50 or sell_tax > 50:
+        risk += 20
+        warnings.append("Extremely high transaction tax")
+
+    risk = clamp(risk)
+
+    if risk >= 60:
+        level = "HIGH RISK"
+    elif risk >= 30:
+        level = "CAUTION"
+    else:
+        level = "LOW DETECTED RISK"
+
+    return {
+        "available": True,
+        "provider": "GoPlus",
+        "riskScore": risk,
+        "level": level,
+        "warnings": warnings,
+        "checks": checks,
+        "buyTax": buy_tax,
+        "sellTax": sell_tax,
+        "source": "GoPlus Token Security API"
+    }
 
 
-# ==========================================
-# BACKGROUND REFRESH
-# ==========================================
+def analyze_solana_security(token_address):
+    url = RUGCHECK + "/tokens/" + quote(token_address, safe="") + "/report"
 
-def pool_loop():
-    while True:
-        update_pools()
-        time.sleep(POOL_REFRESH)
+    payload = api_get(url)
+
+    if not isinstance(payload, dict):
+        raise ValueError("Unexpected RugCheck response.")
+
+    warnings = []
+    checks = []
+    risk = 0
+
+    token_data = payload.get("token", {})
+    if not isinstance(token_data, dict):
+        token_data = {}
+
+    mint_authority = token_data.get("mintAuthority")
+    freeze_authority = token_data.get("freezeAuthority")
+
+    if mint_authority:
+        warnings.append("Mint authority is still enabled")
+        checks.append({
+            "name": "Mint authority",
+            "status": "WARNING"
+        })
+        risk += 25
+    else:
+        checks.append({
+            "name": "Mint authority",
+            "status": "PASSED"
+        })
+
+    if freeze_authority:
+        warnings.append("Freeze authority is still enabled")
+        checks.append({
+            "name": "Freeze authority",
+            "status": "WARNING"
+        })
+        risk += 25
+    else:
+        checks.append({
+            "name": "Freeze authority",
+            "status": "PASSED"
+        })
+
+    risks = payload.get("risks", [])
+
+    for item in risks:
+        if not isinstance(item, dict):
+            continue
+
+        description = str(
+            item.get("description") or item.get("name") or "Detected risk"
+        )[:200]
+
+        level = str(item.get("level", "")).lower()
+
+        warnings.append(description)
+
+        if level in ("danger", "critical", "high"):
+            risk += 20
+        elif level in ("warn", "warning", "medium"):
+            risk += 10
+        else:
+            risk += 5
+
+    rugcheck_score = payload.get("score_normalised")
+
+    if rugcheck_score is None:
+        rugcheck_score = payload.get("score_normalized")
+
+    # Do not assume the raw RugCheck score has the same scale
+    # as our own 0-100 security risk score.
+    if rugcheck_score is not None:
+        rugcheck_score = safe_number(rugcheck_score)
+        risk = max(risk, clamp(rugcheck_score))
+
+    risk = clamp(risk)
+
+    if risk >= 60:
+        level = "HIGH RISK"
+    elif risk >= 30:
+        level = "CAUTION"
+    else:
+        level = "LOW DETECTED RISK"
+
+    return {
+        "available": True,
+        "provider": "RugCheck",
+        "riskScore": risk,
+        "level": level,
+        "warnings": warnings[:30],
+        "checks": checks,
+        "rugcheckScore": rugcheck_score,
+        "source": "RugCheck Solana Token Report"
+    }
 
 
-def news_loop():
-    while True:
-        update_news()
-        time.sleep(NEWS_REFRESH)
+def perform_analysis(network_key, token_address):
+    if network_key not in NETWORKS:
+        raise ValueError("Unsupported network.")
+
+    token_address = token_address.strip()
+
+    if not token_address or len(token_address) > 100:
+        raise ValueError("Invalid token address.")
+
+    # Only accept a basic safe address format.
+    if not re.fullmatch(r"[A-Za-z0-9]{20,100}", token_address):
+        raise ValueError("Invalid token address format.")
+
+    cache_key = network_key + ":" + token_address.lower()
+
+    with analysis_lock:
+        cached = analysis_cache.get(cache_key)
+
+        if cached and time.time() - cached["time"] < 300:
+            return cached["data"]
+
+    if network_key == "solana":
+        security = analyze_solana_security(token_address)
+    else:
+        security = analyze_evm_security(network_key, token_address)
+
+    with cache_lock:
+        matching = [
+            p for p in cached_pools
+            if p["network"] == network_key
+            and p["tokenAddress"].lower() == token_address.lower()
+        ]
+
+    if matching:
+        market = max(matching, key=lambda p: p["liquidity"])
+    else:
+        market = None
+
+    opportunity = market["score"] if market else None
+    market_risk = market["riskScore"] if market else None
+
+    if security["available"]:
+        security_risk = security["riskScore"]
+    else:
+        security_risk = None
+
+    if security_risk is None:
+        assessment = "SECURITY DATA UNAVAILABLE"
+    elif security_risk >= 60:
+        assessment = "HIGH RISK"
+    elif security_risk >= 30:
+        assessment = "CAUTION"
+    elif market and market["liquidity"] < 1000:
+        assessment = "LOW LIQUIDITY"
+    else:
+        assessment = "NO MAJOR FLAGS DETECTED"
+
+    report = {
+        "ok": True,
+        "network": network_key,
+        "networkName": NETWORKS[network_key]["name"],
+        "tokenAddress": token_address,
+        "assessment": assessment,
+        "security": security,
+        "opportunityScore": opportunity,
+        "marketRiskScore": market_risk,
+        "market": market,
+        "generated": utc_now(),
+        "limitations": [
+            "This is automated screening, not a complete security audit.",
+            "A low detected risk does not prove a token is safe.",
+            "Security providers may have incomplete or delayed information.",
+            "Opportunity scores are not price predictions or buy recommendations."
+        ]
+    }
+
+    with analysis_lock:
+        analysis_cache[cache_key] = {
+            "time": time.time(),
+            "data": report
+        }
+
+    return report
 
 
-# ==========================================
+# ============================================================
 # WEBSITE
-# ==========================================
+# ============================================================
 
-PAGE = r'''<!DOCTYPE html>
+HTML = r"""
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#090817">
-
-<title>CoinSentra AI - Crypto Intelligence</title>
+<title>CoinSentraAI Buyer Beta</title>
 
 <style>
-:root {
---bg:#090817;
---panel:#15122a;
---line:#342b55;
---text:#f5f1ff;
---muted:#aaa2c3;
---purple:#a78bfa;
---cyan:#52e5e5;
---red:#ff637d;
---green:#54e0a0;
---yellow:#ffd166;
+*{box-sizing:border-box}
+body{
+ margin:0;background:#080a12;color:#eeeefb;
+ font-family:Arial,sans-serif
 }
-
-* { box-sizing:border-box; }
-
-body {
-margin:0;
-background:radial-gradient(circle at 50% -20%,#30205d,#090817 50%);
-color:var(--text);
-font-family:Arial,sans-serif;
+header{
+ padding:23px 16px;background:#101020;
+ border-bottom:1px solid #302852
 }
-
-.wrap {
-max-width:1200px;
-margin:auto;
-padding:20px;
+.logo{font-size:27px;font-weight:bold;color:#a78bfa}
+.subtitle{font-size:12px;color:#a3a2bd;margin-top:6px}
+.status{font-size:11px;color:#75efb0;margin-top:12px}
+main{max-width:1150px;margin:auto;padding:16px}
+h2{font-size:19px;margin:22px 0 12px}
+.stats{
+ display:grid;grid-template-columns:repeat(2,1fr);
+ gap:10px;margin-bottom:18px
 }
-
-header {
-display:flex;
-justify-content:space-between;
-align-items:center;
-gap:12px;
-flex-wrap:wrap;
+.stat,.panel,.token{
+ background:#111323;border:1px solid #292944;
+ border-radius:12px;padding:14px
 }
-
-.brand {
-font-size:26px;
-font-weight:900;
+.stat-label{font-size:11px;color:#a6a7c5}
+.stat-value{font-size:24px;color:#b6a0ff;font-weight:bold;margin-top:8px}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+input,select,button{
+ background:#17172a;color:#eeeefb;border:1px solid #45406c;
+ border-radius:8px;padding:12px;font-size:13px
 }
-
-.brand span { color:var(--purple); }
-
-.muted {
-color:var(--muted);
-font-size:12px;
+input{min-width:0;flex:1}
+button{cursor:pointer}
+button:disabled{opacity:.5}
+.primary{background:#453276;border-color:#7959b9}
+.notice{
+ background:#151426;border:1px solid #383052;
+ border-radius:10px;padding:13px;color:#c5c4dc;
+ font-size:12px;line-height:1.6;margin:14px 0
 }
-
-.pill,.tag {
-border:1px solid var(--line);
-border-radius:30px;
-padding:7px 10px;
-font-size:11px;
-color:var(--cyan);
+#message{font-size:12px;color:#aaa9c7;margin:12px 0;line-height:1.6}
+.token{margin-bottom:11px;overflow-wrap:anywhere}
+.token-top{display:flex;justify-content:space-between;gap:10px}
+.token-name{font-size:17px;font-weight:bold}
+.token-symbol{font-size:12px;color:#aaa9c7;margin-top:5px}
+.score{font-size:22px;color:#73f4ae;font-weight:bold;text-align:right}
+.score-label{font-size:10px;color:#aaa9c7;text-align:right}
+.badge{
+ display:inline-block;padding:5px 8px;border-radius:6px;
+ font-size:10px;font-weight:bold;margin-top:9px
 }
-
-.refresh-area {
-display:flex;
-align-items:center;
-gap:10px;
-flex-wrap:wrap;
+.green{background:#123c2d;color:#73f4ae}
+.yellow{background:#38301a;color:#ffd56b}
+.red{background:#461e2a;color:#ff899f}
+.metrics{
+ display:grid;grid-template-columns:repeat(2,1fr);
+ gap:8px;margin-top:14px
 }
-
-.refresh-btn {
-background:linear-gradient(135deg,#7044c9,#38275f);
-color:white;
-border:1px solid var(--purple);
-border-radius:10px;
-padding:11px 15px;
-font-weight:bold;
-font-size:12px;
-cursor:pointer;
-transition:0.2s;
-}
-
-.refresh-btn:hover {
-background:#8055db;
-box-shadow:0 0 15px var(--purple);
-}
-
-.refresh-btn:disabled {
-opacity:0.7;
-cursor:wait;
-}
-
-.refresh-icon {
-display:inline-block;
-font-size:15px;
-margin-right:4px;
-}
-
-.refresh-btn.loading .refresh-icon {
-animation:spin 1s linear infinite;
-}
-
-@keyframes spin {
-to { transform:rotate(360deg); }
-}
-
-.hero {
-margin:22px 0;
-padding:24px;
-border:1px solid #49377a;
-border-radius:17px;
-background:linear-gradient(115deg,#211640,#121126);
-}
-
-.hero h1 {
-font-size:clamp(25px,5vw,40px);
-margin:0 0 8px;
-}
-
-.hero p {
-color:var(--muted);
-line-height:1.5;
-margin:0;
-}
-
-.stats {
-display:grid;
-grid-template-columns:repeat(4,1fr);
-gap:10px;
-}
-
-.stat,.card {
-background:var(--panel);
-border:1px solid var(--line);
-border-radius:14px;
-padding:15px;
-}
-
-.stat small {
-color:var(--muted);
-font-size:10px;
-text-transform:uppercase;
-}
-
-.stat strong {
-display:block;
-font-size:25px;
-margin-top:8px;
-}
-
-.section {
-display:flex;
-justify-content:space-between;
-align-items:center;
-gap:10px;
-flex-wrap:wrap;
-margin:28px 0 12px;
-}
-
-.section h2 {
-font-size:20px;
-margin:0;
-}
-
-.controls {
-display:flex;
-gap:8px;
-flex-wrap:wrap;
-margin:12px 0;
-}
-
-button,select {
-background:#211b3b;
-color:var(--text);
-border:1px solid var(--line);
-border-radius:9px;
-padding:9px 12px;
-}
-
-.controls button { cursor:pointer; }
-
-.active {
-border-color:var(--purple);
-background:#38275f;
-}
-
-.grid,.newsgrid {
-display:grid;
-grid-template-columns:repeat(2,1fr);
-gap:12px;
-}
-
-.token,.news {
-background:var(--panel);
-border:1px solid var(--line);
-border-radius:13px;
-padding:15px;
-min-width:0;
-}
-
-.head {
-display:flex;
-justify-content:space-between;
-gap:8px;
-}
-
-.token h3,.news h3 {
-font-size:15px;
-margin:0 0 7px;
-overflow-wrap:anywhere;
-}
-
-.token a,.news a {
-color:var(--text);
-text-decoration:none;
-}
-
-.tag {
-color:var(--purple);
-white-space:nowrap;
-}
-
-.high { color:var(--red); background:#421c31; }
-.medium { color:var(--yellow); background:#3c321b; }
-.low { color:var(--green); background:#14372d; }
-
-.metrics {
-display:grid;
-grid-template-columns:repeat(3,1fr);
-gap:7px;
-margin-top:12px;
-}
-
-.metric {
-background:#0e0c1e;
-border-radius:8px;
-padding:9px;
-}
-
-.metric small {
-display:block;
-color:var(--muted);
-font-size:10px;
-}
-
-.metric b {
-display:block;
-margin-top:5px;
-font-size:13px;
-}
-
-.bar {
-height:5px;
-background:#302945;
-border-radius:8px;
-margin-top:12px;
-overflow:hidden;
-}
-
-.bar i {
-display:block;
-height:100%;
-background:linear-gradient(90deg,var(--purple),var(--cyan));
-}
-
-.news p {
-font-size:12px;
-line-height:1.5;
-color:var(--muted);
-}
-
-.foot {
-font-size:11px;
-color:var(--muted);
-margin-top:12px;
-}
-
-footer {
-text-align:center;
-color:var(--muted);
-font-size:11px;
-padding:28px 0;
-line-height:1.8;
-}
-
-@media(max-width:700px) {
-.stats { grid-template-columns:repeat(2,1fr); }
-.grid,.newsgrid { grid-template-columns:1fr; }
-.wrap { padding:13px; }
-.hero { padding:18px; }
+.metric{background:#0b0d18;padding:10px;border-radius:7px}
+.metric-label{font-size:10px;color:#999ab8}
+.metric-value{font-size:14px;font-weight:bold;margin-top:6px}
+.address{font-size:11px;color:#a78bfa;margin-top:12px;word-break:break-all}
+.links{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px}
+.links a{color:#b9a6ff;text-decoration:none;font-size:12px}
+.analyze{width:100%;margin-top:13px;background:#33275a}
+.empty{text-align:center;padding:30px;color:#aaa9c7}
+#report{display:none;margin-top:15px}
+.report-title{font-size:20px;font-weight:bold;margin-bottom:10px}
+.check{padding:10px;background:#0b0d18;border-radius:7px;margin:7px 0;font-size:12px}
+.passed{color:#73f4ae}
+.warning{color:#ff899f}
+.unknown{color:#ffd56b}
+.small{font-size:11px;color:#aaa9c7;line-height:1.7}
+footer{text-align:center;padding:25px;color:#777892;font-size:11px;line-height:1.7}
+@media(min-width:700px){
+ .stats{grid-template-columns:repeat(4,1fr)}
+ .metrics{grid-template-columns:repeat(4,1fr)}
 }
 </style>
 </head>
 
 <body>
-<main class="wrap">
-
 <header>
-<div>
-<div class="brand">COINSENTRA <span>AI</span></div>
-<div class="muted">
-Crypto Intelligence • Solana Scanner • Market News
-</div>
-</div>
-
-<div class="refresh-area">
-<div class="pill">● SYSTEM ONLINE</div>
-<button id="refreshPage" class="refresh-btn"
-onclick="refreshPage()">
-<span class="refresh-icon">↻</span>
-<span id="refreshText">REFRESH PAGE</span>
-</button>
-</div>
+ <div class="logo">CoinSentraAI</div>
+ <div class="subtitle">MULTI-CHAIN AI CRYPTO INTELLIGENCE</div>
+ <div class="status" id="status">● STARTING BUYER BETA</div>
 </header>
 
-<section class="hero">
-<h1>See the signal. Understand the risk.</h1>
-<p>
-Track new Solana pools, review liquidity and trading activity,
-and follow crypto headlines from multiple publishers
-in one dashboard.
-</p>
-</section>
+<main>
 
-<section class="stats">
-<div class="stat">
-<small>Pools found</small>
-<strong id="pc">—</strong>
-</div>
+ <div class="stats">
+  <div class="stat">
+   <div class="stat-label">Total Pools Found</div>
+   <div class="stat-value" id="total">0</div>
+  </div>
+  <div class="stat">
+   <div class="stat-label">Solana Pools</div>
+   <div class="stat-value" id="sol">0</div>
+  </div>
+  <div class="stat">
+   <div class="stat-label">EVM Pools</div>
+   <div class="stat-value" id="evm">0</div>
+  </div>
+  <div class="stat">
+   <div class="stat-label">Opportunities 70+</div>
+   <div class="stat-value" id="opportunities">0</div>
+  </div>
+ </div>
 
-<div class="stat">
-<small>High-risk pools</small>
-<strong id="hc">—</strong>
-</div>
+ <div class="notice">
+  <strong>CoinSentraAI Buyer Beta 6.0</strong><br>
+  Discover new tokens on Solana, Ethereum, BNB Chain and Base.
+  Research liquidity, volume and security warnings before making
+  your own decisions.
+  No wallet connection or automatic purchases.
+ </div>
 
-<div class="stat">
-<small>Score 70+</small>
-<strong id="gc">—</strong>
-</div>
+ <h2>Multi-chain Scanner</h2>
 
-<div class="stat">
-<small>News headlines</small>
-<strong id="nc">—</strong>
-</div>
-</section>
+ <div class="toolbar">
+  <select id="network" onchange="renderPools()">
+   <option value="all">All Networks</option>
+   <option value="solana">Solana</option>
+   <option value="ethereum">Ethereum</option>
+   <option value="bnb">BNB Chain</option>
+   <option value="base">Base</option>
+  </select>
 
-<div class="section">
-<h2>⚡ Solana New Token Scanner</h2>
-<span class="muted" id="ps">Loading...</span>
-</div>
+  <select id="filter" onchange="renderPools()">
+   <option value="all">All Tokens</option>
+   <option value="opportunities">Opportunity 70+</option>
+   <option value="risk">Market Risk 60+</option>
+   <option value="liquid">Liquidity $1,000+</option>
+  </select>
 
-<div class="controls" id="filters">
-<button class="active" data-f="all">All pools</button>
-<button data-f="good">Score 70+</button>
-<button data-f="high">High risk</button>
-<button data-f="liq">Liquidity $1,000+</button>
+  <select id="sort" onchange="renderPools()">
+   <option value="score">Opportunity Score</option>
+   <option value="liquidity">Liquidity</option>
+   <option value="volume">Volume</option>
+   <option value="age">Newest First</option>
+  </select>
 
-<select id="sort">
-<option value="score">Sort: AI score</option>
-<option value="liq">Sort: Liquidity</option>
-<option value="vol">Sort: 24h volume</option>
-</select>
-</div>
+  <button class="primary" onclick="loadPools()">Refresh</button>
+ </div>
 
-<div class="grid" id="pools">
-<div class="card">Loading Solana pools...</div>
-</div>
+ <div id="message">Loading market data...</div>
+ <section id="tokens"></section>
 
-<div class="section">
-<h2>📰 Latest Crypto News</h2>
-<span class="muted" id="ns">Loading headlines...</span>
-</div>
+ <h2>Search and Research a Token</h2>
 
-<div class="newsgrid" id="news">
-<div class="card">Loading crypto news...</div>
-</div>
+ <div class="panel">
+  <div class="small">
+   Enter a token name, symbol or contract address.
+   Select its blockchain.
+  </div>
 
-<footer>
-CoinSentra AI 5.1
-<br>
-Data: GeckoTerminal public API • CoinDesk • Cointelegraph • Decrypt
-<br>
-Scores and sentiment are automated indicators, not financial advice.
-Always verify token contracts and news independently.
-<br>
-<a href="https://x.com/CoinSentraAI"
-style="color:#a78bfa">
-Follow CoinSentra AI on X
-</a>
-</footer>
+  <div class="toolbar" style="margin-top:12px">
+   <select id="searchNetwork">
+    <option value="solana">Solana</option>
+    <option value="ethereum">Ethereum</option>
+    <option value="bnb">BNB Chain</option>
+    <option value="base">Base</option>
+   </select>
+   <input id="query" placeholder="Token name, symbol or contract address">
+   <button class="primary" onclick="searchTokens()">Search</button>
+  </div>
+
+  <div id="searchResults"></div>
+ </div>
+
+ <div id="report" class="panel">
+  <h2>Buyer Research Report</h2>
+  <div id="reportContent"></div>
+ </div>
+
+ <div class="notice">
+  <strong>Important risk information</strong><br>
+  Opportunity score is a market-data heuristic, not a prediction.
+  Market risk and contract security are different measurements.
+  Security data can be unavailable or incomplete. No automated
+  scan can guarantee that a token is safe or profitable.
+ </div>
 
 </main>
 
+<footer>
+ CoinSentraAI Buyer Beta 6.0<br>
+ Market data: GeckoTerminal<br>
+ EVM security: GoPlus<br>
+ Solana security: RugCheck<br>
+ Research only — no investment guarantee.
+</footer>
+
 <script>
-let D = {pools:[],news:[]};
-let filter = "all";
+let pools = [];
+let loading = false;
 
-const esc = s => String(s || "").replace(/[&<>"']/g,c=>({
-"&":"&amp;",
-"<":"&lt;",
-">":"&gt;",
-'"':"&quot;",
-"'":"&#39;"
-}[c]));
-
-const cash = n => "$" + Number(n || 0).toLocaleString(
-"en-US",{maximumFractionDigits:0}
-);
-
-const age = n => {
-if(n === null) return "—";
-if(n < 1) return Math.round(n*60)+"m";
-if(n < 48) return n.toFixed(1)+"h";
-return (n/24).toFixed(1)+"d";
-};
-
-
-// ==========================================
-// MANUAL PAGE REFRESH
-// ==========================================
-
-function refreshPage() {
-const button = document.getElementById("refreshPage");
-const text = document.getElementById("refreshText");
-
-button.disabled = true;
-button.classList.add("loading");
-text.textContent = "REFRESHING...";
-
-window.location.reload();
+function num(v){
+ const n = Number(v);
+ return Number.isFinite(n) ? n : 0;
 }
 
-
-// ==========================================
-// TOKEN SCANNER
-// ==========================================
-
-function renderPools() {
-let items = [...D.pools];
-
-if(filter === "good")
-items = items.filter(x => x.score >= 70);
-
-if(filter === "high")
-items = items.filter(x => x.risk >= 60);
-
-if(filter === "liq")
-items = items.filter(x => x.liquidity >= 1000);
-
-let sort = document.getElementById("sort").value;
-
-items.sort((a,b) =>
-sort === "liq" ? b.liquidity-a.liquidity :
-sort === "vol" ? b.volume24-a.volume24 :
-b.score-a.score
-);
-
-document.getElementById("pools").innerHTML =
-items.length ? items.map(x => `
-
-<article class="token">
-<div class="head">
-<div>
-<h3>
-<a href="${esc(x.dexUrl)}"
-target="_blank" rel="noopener">
-${esc(x.name)}
-</a>
-</h3>
-
-<div class="muted">
-${esc((x.address || "").slice(0,8))}...${esc((x.address || "").slice(-6))}
-</div>
-</div>
-
-<span class="tag ${
-x.risk>=60 ? "high" :
-x.risk>=35 ? "medium" : "low"
-}">
-${esc(x.riskLabel)} RISK
-</span>
-</div>
-
-<div class="metrics">
-<div class="metric">
-<small>AI opportunity</small>
-<b>${x.score}/100</b>
-</div>
-
-<div class="metric">
-<small>Liquidity</small>
-<b>${cash(x.liquidity)}</b>
-</div>
-
-<div class="metric">
-<small>24h volume</small>
-<b>${cash(x.volume24)}</b>
-</div>
-
-<div class="metric">
-<small>Pool age</small>
-<b>${age(x.ageHours)}</b>
-</div>
-
-<div class="metric">
-<small>24h buys</small>
-<b>${x.buys24}</b>
-</div>
-
-<div class="metric">
-<small>24h sells</small>
-<b>${x.sells24}</b>
-</div>
-</div>
-
-<div class="bar">
-<i style="width:${x.score}%"></i>
-</div>
-
-<div class="foot">
-Click token name to inspect on DexScreener
-</div>
-</article>
-`).join("") :
-'<div class="card">No pools match this filter.</div>';
+function money(v){
+ v = num(v);
+ if(v >= 1e9) return "$" + (v/1e9).toFixed(2) + "B";
+ if(v >= 1e6) return "$" + (v/1e6).toFixed(2) + "M";
+ if(v >= 1000) return "$" + (v/1000).toFixed(2) + "K";
+ return "$" + v.toFixed(v < 1 ? 6 : 2);
 }
 
-
-// ==========================================
-// CRYPTO NEWS
-// ==========================================
-
-function renderNews() {
-document.getElementById("news").innerHTML =
-D.news.length ? D.news.map(n => `
-
-<article class="news">
-<div class="head">
-<span class="tag">${esc(n.source)}</span>
-
-<span class="tag ${
-n.sentiment === "Positive" ? "low" :
-n.sentiment === "Negative" ? "high" :
-"medium"
-}">
-${esc(n.sentiment)}
-</span>
-</div>
-
-<h3 style="margin-top:12px">
-<a href="${esc(n.link)}"
-target="_blank" rel="noopener">
-${esc(n.title)}
-</a>
-</h3>
-
-${n.summary ? `<p>${esc(n.summary)}</p>` : ""}
-
-<div class="foot">
-${n.published ?
-new Date(n.published).toLocaleString() :
-"Time unavailable"}
-·
-<a href="${esc(n.link)}"
-target="_blank" rel="noopener"
-style="color:#a78bfa">
-Read full story ↗
-</a>
-</div>
-</article>
-`).join("") :
-'<div class="card">News feeds temporarily unavailable. Try again shortly.</div>';
+function esc(v){
+ return String(v ?? "").replace(/[&<>"']/g,c=>({
+ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+ })[c]);
 }
 
+async function loadPools(){
+ if(loading) return;
+ loading = true;
+ document.getElementById("status").textContent =
+  "● UPDATING FOUR NETWORKS";
 
-// ==========================================
-// UPDATE DASHBOARD
-// ==========================================
+ try{
+  const response = await fetch("/api/pools",{cache:"no-store"});
+  const data = await response.json();
 
-async function update() {
-try {
-let response = await fetch(
-"/api/data",
-{cache:"no-store"}
-);
+  if(!response.ok || !data.ok) throw new Error(data.error || "Unavailable");
 
-if(!response.ok)
-throw Error(response.status);
+  pools = data.pools || [];
 
-D = await response.json();
+  document.getElementById("total").textContent = pools.length;
+  document.getElementById("sol").textContent =
+   pools.filter(p=>p.network==="solana").length;
+  document.getElementById("evm").textContent =
+   pools.filter(p=>p.network!=="solana").length;
+  document.getElementById("opportunities").textContent =
+   pools.filter(p=>p.score>=70).length;
 
-document.getElementById("pc").textContent =
-D.pools.length;
+  document.getElementById("status").textContent =
+   "● MARKET DATA CONNECTED";
 
-document.getElementById("hc").textContent =
-D.pools.filter(x => x.risk >= 60).length;
+  const errors = Object.keys(data.errors || {});
 
-document.getElementById("gc").textContent =
-D.pools.filter(x => x.score >= 70).length;
+  document.getElementById("message").textContent =
+   "Last successful update: " +
+   (data.updated ? new Date(data.updated).toLocaleString() : "Not yet available") +
+   (errors.length ? ". Networks with errors: " + errors.join(", ") : "") +
+   ". Data refresh approximately every 90 seconds.";
 
-document.getElementById("nc").textContent =
-D.news.length;
+  renderPools();
 
-document.getElementById("ps").textContent =
-D.pool_error ||
-"Updated: " +
-(D.pool_updated ?
-new Date(D.pool_updated).toLocaleTimeString() :
-"waiting");
-
-document.getElementById("ns").textContent =
-D.news_error ||
-"Updated: " +
-(D.news_updated ?
-new Date(D.news_updated).toLocaleTimeString() :
-"waiting");
-
-renderPools();
-renderNews();
-
-} catch(error) {
-document.getElementById("ps").textContent =
-"Dashboard update failed: " + error.message;
-}
+ }catch(e){
+  document.getElementById("status").textContent =
+   "● DATA SERVICE ISSUE";
+  document.getElementById("message").textContent =
+   "Market data unavailable: " + e.message;
+ }finally{
+  loading = false;
+ }
 }
 
+function tokenCard(p){
+ const risk = num(p.riskScore);
+ let badge = "WATCH";
+ let cls = "yellow";
 
-// ==========================================
-// FILTERS
-// ==========================================
+ if(risk >= 60){
+  badge = "HIGH MARKET RISK";
+  cls = "red";
+ }else if(p.score >= 70){
+  badge = "OPPORTUNITY TO RESEARCH";
+  cls = "green";
+ }
 
-document.querySelectorAll("#filters button")
-.forEach(button => {
-button.onclick = () => {
-document.querySelectorAll("#filters button")
-.forEach(b => b.classList.remove("active"));
+ return `
+ <article class="token">
+  <div class="token-top">
+   <div>
+    <div class="token-name">${esc(p.name)}</div>
+    <div class="token-symbol">${esc(p.symbol)} · ${esc(p.networkName)}</div>
+    <span class="badge ${cls}">${badge}</span>
+   </div>
+   <div>
+    <div class="score">${num(p.score)}/100</div>
+    <div class="score-label">OPPORTUNITY</div>
+   </div>
+  </div>
 
-button.classList.add("active");
-filter = button.dataset.f;
-renderPools();
-};
-});
+  <div class="metrics">
+   <div class="metric">
+    <div class="metric-label">Price</div>
+    <div class="metric-value">${money(p.price)}</div>
+   </div>
+   <div class="metric">
+    <div class="metric-label">Liquidity</div>
+    <div class="metric-value">${money(p.liquidity)}</div>
+   </div>
+   <div class="metric">
+    <div class="metric-label">24h Volume</div>
+    <div class="metric-value">${money(p.volume)}</div>
+   </div>
+   <div class="metric">
+    <div class="metric-label">Market Cap / FDV</div>
+    <div class="metric-value">${money(p.marketCap)}</div>
+   </div>
+   <div class="metric">
+    <div class="metric-label">Pool Age</div>
+    <div class="metric-value">${esc(p.age)}</div>
+   </div>
+   <div class="metric">
+    <div class="metric-label">Market Risk</div>
+    <div class="metric-value">${risk}/100</div>
+   </div>
+  </div>
 
-document.getElementById("sort").onchange = renderPools;
+  <div class="address">Contract: ${esc(p.tokenAddress)}</div>
 
-update();
-setInterval(update,30000);
+  <div class="links">
+   <a href="${esc(p.dex)}" target="_blank" rel="noopener">DEX Screener</a>
+   <a href="${esc(p.explorer)}" target="_blank" rel="noopener">Blockchain Explorer</a>
+  </div>
 
+  <button class="analyze"
+   onclick="analyzeToken('${esc(p.network)}','${esc(p.tokenAddress)}')">
+   Analyze Before Buying
+  </button>
+ </article>`;
+}
+
+function renderPools(){
+ const network = document.getElementById("network").value;
+ const filter = document.getElementById("filter").value;
+ const sort = document.getElementById("sort").value;
+
+ let list = pools.slice();
+
+ if(network!=="all") list=list.filter(p=>p.network===network);
+
+ if(filter==="opportunities") list=list.filter(p=>p.score>=70);
+ if(filter==="risk") list=list.filter(p=>p.riskScore>=60);
+ if(filter==="liquid") list=list.filter(p=>p.liquidity>=1000);
+
+ if(sort==="score") list.sort((a,b)=>b.score-a.score);
+ if(sort==="liquidity") list.sort((a,b)=>b.liquidity-a.liquidity);
+ if(sort==="volume") list.sort((a,b)=>b.volume-a.volume);
+ if(sort==="age") list.sort((a,b)=>a.ageSeconds-b.ageSeconds);
+
+ document.getElementById("tokens").innerHTML =
+  list.length ? list.map(tokenCard).join("") :
+  '<div class="empty">No matching tokens found.</div>';
+}
+
+async function searchTokens(){
+ const network = document.getElementById("searchNetwork").value;
+ const query = document.getElementById("query").value.trim();
+ const output = document.getElementById("searchResults");
+
+ if(!query){
+  output.textContent = "Enter a token name or contract address.";
+  return;
+ }
+
+ output.textContent = "Searching market data...";
+
+ try{
+  const url = "/api/search?network=" + encodeURIComponent(network) +
+   "&q=" + encodeURIComponent(query);
+
+  const response = await fetch(url,{cache:"no-store"});
+  const data = await response.json();
+
+  if(!response.ok || !data.ok) throw new Error(data.error || "Search failed");
+
+  output.innerHTML = data.results.length ?
+   data.results.map(tokenCard).join("") :
+   '<div class="empty">No matching pools found.</div>';
+
+ }catch(e){
+  output.textContent = "Search error: " + e.message;
+ }
+}
+
+async function analyzeToken(network,address){
+ const box = document.getElementById("report");
+ const content = document.getElementById("reportContent");
+
+ box.style.display = "block";
+ content.textContent = "Checking token security and market information...";
+
+ box.scrollIntoView({behavior:"smooth"});
+
+ try{
+  const url = "/api/analyze?network=" + encodeURIComponent(network) +
+   "&address=" + encodeURIComponent(address);
+
+  const response = await fetch(url,{cache:"no-store"});
+  const data = await response.json();
+
+  if(!response.ok || !data.ok) throw new Error(data.error || "Analysis failed");
+
+  const sec = data.security || {};
+  const warnings = sec.warnings || [];
+  const checks = sec.checks || [];
+
+  let html = `
+   <div class="report-title">${esc(data.assessment)}</div>
+   <div class="small">${esc(data.networkName)}</div>
+   <div class="address">${esc(data.tokenAddress)}</div>
+
+   <div class="metrics">
+    <div class="metric">
+     <div class="metric-label">Security Risk</div>
+     <div class="metric-value">
+      ${sec.available ? num(sec.riskScore)+"/100" : "Unavailable"}
+     </div>
+    </div>
+    <div class="metric">
+     <div class="metric-label">Security Provider</div>
+     <div class="metric-value">${esc(sec.provider || "None")}</div>
+    </div>
+    <div class="metric">
+     <div class="metric-label">Opportunity</div>
+     <div class="metric-value">
+      ${data.opportunityScore===null ? "No market data" : data.opportunityScore+"/100"}
+     </div>
+    </div>
+    <div class="metric">
+     <div class="metric-label">Market Risk</div>
+     <div class="metric-value">
+      ${data.marketRiskScore===null ? "Unknown" : data.marketRiskScore+"/100"}
+     </div>
+    </div>
+   </div>
+  `;
+
+  if(sec.available){
+   html += "<h3>Security checks</h3>";
+
+   if(checks.length){
+    html += checks.map(c=>{
+     const status = c.status || "UNKNOWN";
+     const cls = status==="PASSED" ? "passed" :
+      status==="WARNING" ? "warning" : "unknown";
+
+     return `<div class="check">
+      ${esc(c.name)}:
+      <strong class="${cls}">${esc(status)}</strong>
+     </div>`;
+    }).join("");
+   }
+
+   if(warnings.length){
+    html += "<h3>Detected warnings</h3>";
+    html += warnings.map(w=>
+     `<div class="check warning">⚠ ${esc(w)}</div>`
+    ).join("");
+   }else{
+    html += '<div class="check passed">No warnings returned by this provider. This is not proof of safety.</div>';
+   }
+
+   if(sec.buyTax!==undefined){
+    html += `<div class="check">
+     Buy tax: ${num(sec.buyTax)}% · Sell tax: ${num(sec.sellTax)}%
+    </div>`;
+   }
+  }else{
+   html += '<div class="check warning">Security data unavailable. Do not treat this token as verified safe.</div>';
+  }
+
+  if(data.market){
+   html += `
+    <h3>Market information</h3>
+    <div class="metrics">
+     <div class="metric"><div class="metric-label">Liquidity</div>
+      <div class="metric-value">${money(data.market.liquidity)}</div></div>
+     <div class="metric"><div class="metric-label">24h Volume</div>
+      <div class="metric-value">${money(data.market.volume)}</div></div>
+     <div class="metric"><div class="metric-label">Price</div>
+      <div class="metric-value">${money(data.market.price)}</div></div>
+     <div class="metric"><div class="metric-label">Pool Age</div>
+      <div class="metric-value">${esc(data.market.age)}</div></div>
+    </div>`;
+  }else{
+   html += '<div class="check">No matching market pool was found in the current scanner cache.</div>';
+  }
+
+  html += "<h3>Important limitations</h3>";
+  html += (data.limitations || []).map(x=>
+   `<div class="check">${esc(x)}</div>`
+  ).join("");
+
+  html += `<div class="small">Report generated: ${esc(data.generated)}</div>`;
+
+  content.innerHTML = html;
+
+ }catch(e){
+  content.textContent = "Analysis error: " + e.message;
+ }
+}
+
+loadPools();
+setInterval(loadPools,90000);
 </script>
 </body>
-</html>'''
+</html>
+"""
 
 
-# ==========================================
-# WEB SERVER
-# ==========================================
+# ============================================================
+# HTTP SERVER
+# ============================================================
 
 class Handler(BaseHTTPRequestHandler):
 
-    def send_page(self, body, content_type):
-        self.send_response(200)
+    def send_content(self, status, content, content_type):
+        encoded = content.encode("utf-8")
 
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header(
-            "Cache-Control",
-            "no-store, no-cache, must-revalidate"
-        )
-        self.send_header("Pragma", "no-cache")
-        self.send_header("Expires", "0")
-        self.send_header("Content-Length", str(len(body)))
-
+        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(body)
+
+        self.wfile.write(encoded)
+
+    def send_json(self, status, data):
+        self.send_content(
+            status,
+            json.dumps(data, ensure_ascii=False),
+            "application/json; charset=utf-8"
+        )
 
     def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        params = parse_qs(parsed.query)
 
-        if self.path == "/api/data":
-            with lock:
-                body = json.dumps(data).encode("utf-8")
-
-            self.send_page(
-                body,
-                "application/json; charset=utf-8"
-            )
-            return
-
-        if self.path in ("/", "/index.html"):
-            body = PAGE.encode("utf-8")
-
-            self.send_page(
-                body,
+        if path == "/":
+            self.send_content(
+                200,
+                HTML,
                 "text/html; charset=utf-8"
             )
             return
 
-        self.send_response(404)
-        self.end_headers()
+        if path == "/health":
+            self.send_json(200, {
+                "ok": True,
+                "service": "CoinSentraAI Buyer Beta 6.0",
+                "networks": list(NETWORKS.keys()),
+                "updated": last_success
+            })
+            return
 
-    def log_message(self, fmt, *args):
-        print("[CoinSentraAI]", fmt % args)
+        if path == "/api/pools":
+            with cache_lock:
+                pools_snapshot = list(cached_pools)
+                updated_snapshot = last_success
+                errors_snapshot = dict(last_errors)
+
+            if updated_snapshot is None:
+                self.send_json(503, {
+                    "ok": False,
+                    "error": "Market data is loading for the first time.",
+                    "errors": errors_snapshot
+                })
+                return
+
+            self.send_json(200, {
+                "ok": True,
+                "pools": pools_snapshot,
+                "count": len(pools_snapshot),
+                "updated": updated_snapshot,
+                "errors": errors_snapshot
+            })
+            return
+
+        if path == "/api/search":
+            network = params.get("network", [""])[0].lower()
+            query = params.get("q", [""])[0]
+
+            try:
+                results = search_tokens(query, network)
+                self.send_json(200, {
+                    "ok": True,
+                    "results": results,
+                    "count": len(results)
+                })
+            except Exception as error:
+                self.send_json(400, {
+                    "ok": False,
+                    "error": str(error)[:250]
+                })
+            return
+
+        if path == "/api/analyze":
+            network = params.get("network", [""])[0].lower()
+            address = params.get("address", [""])[0]
+
+            try:
+                report = perform_analysis(network, address)
+                self.send_json(200, report)
+            except HTTPError as error:
+                self.send_json(502, {
+                    "ok": False,
+                    "error": "Security provider HTTP error: " + str(error.code)
+                })
+            except Exception as error:
+                self.send_json(400, {
+                    "ok": False,
+                    "error": str(error)[:250]
+                })
+            return
+
+        self.send_content(
+            404,
+            "Not found",
+            "text/plain; charset=utf-8"
+        )
+
+    def log_message(self, format_string, *args):
+        return
 
 
-# ==========================================
-# START COINSENTRA AI
-# ==========================================
+# ============================================================
+# START SERVER
+# ============================================================
 
-if __name__ == "__main__":
-
-    threading.Thread(
-        target=pool_loop,
+def main():
+    worker = threading.Thread(
+        target=market_data_worker,
         daemon=True
-    ).start()
-
-    threading.Thread(
-        target=news_loop,
-        daemon=True
-    ).start()
-
-    print(
-        f"CoinSentra AI 5.1 starting on {HOST}:{PORT}"
     )
+    worker.start()
 
     server = ThreadingHTTPServer(
         (HOST, PORT),
         Handler
     )
 
-    server.serve_forever()
+    print("======================================")
+    print("CoinSentraAI Buyer Beta 6.0")
+    print("======================================")
+    print("Server running on port:", PORT)
+    print("Networks: Solana, Ethereum, BNB, Base")
+    print("Market refresh:", REFRESH_SECONDS, "seconds")
+    print("Buyer research: ENABLED")
+    print("Wallet connections: DISABLED")
+    print("Automatic purchases: DISABLED")
+    print("======================================")
+
+    try:
+        server.serve_forever()
+
+    except KeyboardInterrupt:
+        print("CoinSentraAI stopped.")
+
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
